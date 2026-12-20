@@ -1,0 +1,28 @@
+.file-select-heading,.file-select-cell{width:54px;text-align:center!important}
+.record-select-checkbox{width:18px;height:18px;margin:0;accent-color:var(--brand);vertical-align:middle;cursor:pointer}
+#fileTable tbody tr{cursor:pointer}
+#fileTable tbody tr.selected{background:#f3edff}
+.record-status-cell{white-space:nowrap;vertical-align:middle}
+.record-status-cell .status+.status{margin-left:6px}
+.record-action-cell{text-align:center;white-space:nowrap}
+.detail-action{min-height:34px;padding:6px 12px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--brand-ink);font-size:12px;font-weight:620;cursor:pointer}
+.detail-action:hover{border-color:var(--brand);color:var(--brand)}
+.record-action-cell .detail-action+.detail-action{margin-left:6px}
+.process-action{background:var(--brand);border-color:var(--brand);color:#fff}
+.process-action:hover{background:var(--brand-hover);border-color:var(--brand-hover);color:#fff}
+.event-association-panel{margin-top:18px}
+.event-source-info{margin:12px 0 16px}
+.event-list-panel{margin:18px 0 4px}
+.event-list-panel h3{margin:0 0 10px;color:var(--brand-ink);font-size:15px;font-weight:680}
+.event-list-table .tablewrap{max-height:360px;overflow:auto;border:1px solid var(--line);border-radius:var(--radius-sm)}
+.event-list-table table{min-width:640px}
+.event-list-table thead th{position:sticky;top:0;z-index:1}
+.event-list-table td{white-space:nowrap}
+.event-file-dropzone{min-height:205px;margin:14px 0 18px}
+.event-file-dropzone .upload-cloud{font-size:42px}
+.event-file-dropzone .file-selection{margin-top:12px;color:var(--muted);font-size:13px}
+.event-form{margin-top:16px}
+.event-form>label{display:block;margin-top:16px}
+.event-confirm-label{display:flex;align-items:center;gap:8px;width:max-content;max-width:100%;margin:10px 0 0;font-weight:400;white-space:nowrap}
+.event-confirm-label input{flex:0 0 auto;width:16px;height:16px;margin:0;padding:0;accent-color:var(--brand)}
+@media(max-width:760px){.toolbar{flex-wrap:wrap}.toolbar>#search,.toolbar>#folderFilter{flex:1 1 100%;min-width:0}.event-association-panel .formgrid{grid-template-columns:1fr}}

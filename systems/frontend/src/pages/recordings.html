@@ -1,0 +1,33 @@
+<section id="view-recordings" class="view hidden">
+  <div class="pagehead">
+    <div><h1>脑电数据</h1><div class="sub">原始记录不可变；采样率、单位和通道类型按文件元数据读取，CSV 需手动填写。</div></div>
+    <button class="primary" onclick="navigateUpload(Number(folder.value)||null)">上传 EEG 文件</button>
+  </div>
+  <section class="card">
+    <div class="toolbar"><input id="search" placeholder="搜索文件名或通道" oninput="resetRecordingsPage()"><select id="folderFilter" onchange="resetRecordingsPage()"><option value="">所有项目文件夹</option></select></div>
+    <div id="fileTable" class="tablewrap"></div>
+    <nav id="recordingsPagination" class="pagination" aria-label="记录列表分页"></nav>
+  </section>
+  <section id="eventAssociationPanel" class="card event-association-panel">
+    <h2>关联事件标记</h2>
+    <div id="eventSelectionInfo" class="sub">请在脑电数据列表前勾选一条记录。选择框外观为复选框，但同一时间只允许选择一条。</div>
+    <div id="eventSourceInfo" class="callout event-source-info">选中记录后会先检查文件内及已有的事件标记。</div>
+    <section id="eventListPanel" class="event-list-panel hidden" aria-live="polite">
+      <h3 id="eventListTitle">已关联事件列表</h3>
+      <div id="eventListTable" class="event-list-table"></div>
+    </section>
+    <div id="eventFileDropzone" class="upload-dropzone event-file-dropzone hidden">
+      <div class="upload-cloud" aria-hidden="true">⇧</div><h2>拖放事件文件到这里</h2><p>支持博睿康 evt.bdf（BDF+ 标注）及 CSV、TSV、TXT</p>
+      <div class="upload-pickers"><label class="browse-button" for="eventSourceFile">选择事件文件</label></div>
+      <div id="eventFileSummary" class="file-selection" aria-live="polite">尚未选择事件文件</div>
+      <small>事件时间按 EEG 记录起点计算；上传后仍需确认时间偏移并校验关联。</small>
+    </div>
+    <input id="eventSourceFile" class="visually-hidden" type="file" accept=".bdf,.csv,.tsv,.txt" onchange="readEventSourceFile(this.files[0])">
+    <div id="eventForm" class="event-form hidden">
+      <div class="formgrid"><div><label>EEG 记录</label><select id="eventFile" disabled></select></div><div><label>偏移 (秒)</label><input id="eventOffset" type="number" value="0" step="any"></div><div><label>确认偏移</label><label class="event-confirm-label"><input id="eventConfirmed" type="checkbox">已核对并确认此偏移</label></div></div>
+      <label>事件表（每行：时间秒,标签,时长秒）</label><textarea id="eventRows" class="events" placeholder="12.06,trial_start,0"></textarea>
+      <button style="margin-top:10px" onclick="saveEvents()">校验并关联事件</button>
+    </div>
+    <div id="eventMsg" class="msg hidden" role="status" aria-live="polite"></div>
+  </section>
+</section>

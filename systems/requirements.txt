@@ -1,0 +1,10 @@
+numpy>=1.24
+scipy>=1.10
+pytest>=7.0
+fastapi>=0.110
+uvicorn[standard]>=0.27
+mne>=1.13
+matplotlib>=3.8
+python-multipart>=0.0.9
+h5py>=3.10
+mffpy>=0.5

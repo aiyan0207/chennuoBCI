@@ -1,0 +1,11 @@
+@import "./tokens.css";
+@import "./base.css";
+@import "./layout.css";
+@import "./components.css";
+@import "./pages/dashboard.css";
+@import "./pages/upload.css";
+@import "./pages/recording.css";
+@import "./pages/recordings.css";
+@import "./pages/results.css";
+@import "./pages/processing.css";
+@import "./responsive.css";

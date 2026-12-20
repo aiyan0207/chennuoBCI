@@ -1,0 +1,9 @@
+@media(max-width:640px){.app.upload-mode .content{padding:20px 15px 34px}.upload-wizard{padding:18px 14px}.wizard-step{font-size:10px}.wizard-step span{width:36px;height:36px}.wizard-steps>i{margin-top:17px}.upload-dropzone{min-height:240px}.upload-form-card .formgrid{grid-template-columns:1fr}}
+
+@media(max-width:1100px){.split{grid-template-columns:1fr}.cards{grid-template-columns:repeat(2,minmax(150px,1fr))}.workflow-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.project-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+@media(max-width:760px){.topbar{position:sticky;top:0;flex-wrap:wrap;gap:4px 12px;padding:8px 14px}.topbar>.logo{font-size:18px}.topbar>.nav{order:3;flex:1 0 100%;justify-content:flex-start;overflow-x:auto}.topbar>.nav button{padding:7px 10px;min-height:38px}.topright{margin-left:auto}.content{padding:20px 15px 34px}.pagehead{display:block}.actions{margin-top:14px;flex-wrap:wrap}.cards{grid-template-columns:1fr 1fr}.twocol,.threecol,.formgrid{grid-template-columns:1fr}.capability-grid{grid-template-columns:1fr}.quality-row{grid-template-columns:110px 1fr 70px}.desktop-only{display:none}}
+
+@media(max-width:430px){.workflow-grid,.project-grid{grid-template-columns:1fr}.topright{gap:7px}.topright .badge{display:none}.topright button{min-height:36px;padding:7px 10px}.content{padding:16px 11px 28px}.card{padding:17px;margin-bottom:14px}.cards{gap:9px}.stat{padding:14px}.stat-val{font-size:23px}.quality-row{grid-template-columns:1fr;gap:5px}.row{flex-wrap:wrap}.plot{height:210px}}
+
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{scroll-behavior:auto!important;animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}}

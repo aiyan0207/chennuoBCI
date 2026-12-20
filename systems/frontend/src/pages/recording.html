@@ -1,0 +1,42 @@
+<section id="view-recording" class="view hidden">
+  <div class="recording-page">
+    <header class="recording-header card">
+      <div>
+        <h1>EEG 数据详情</h1>
+        <p id="recordTitle" class="record-title">正在读取记录…</p>
+      </div>
+      <div class="recording-actions">
+        <span id="recordStatus" class="status warn">读取中</span>
+        <button onclick="navigate('recordings')">返回数据列表</button>
+        <button class="primary" onclick="navigate('processing')">数据预处理</button>
+      </div>
+    </header>
+
+    <div id="recordMessage" class="msg hidden" role="status" aria-live="polite"></div>
+
+    <section class="card recording-details-card">
+      <div class="record-section-heading">
+        <div>
+          <h2>记录基本信息</h2>
+          <p class="sub">以下内容来自 EEG 文件元数据和实际导入文件；未提供的字段显示为未知。</p>
+        </div>
+      </div>
+      <div id="recordMetrics" class="record-metrics"></div>
+    </section>
+
+    <section class="card">
+      <div class="record-section-heading">
+        <div>
+          <h2>通道与标注</h2>
+          <p id="recordChannelCount" class="sub"></p>
+        </div>
+      </div>
+      <div id="recordChannels" class="record-channel-list"></div>
+      <div class="record-annotations">
+        <b>事件标注列表</b>
+        <div id="recordAnnotationSource" class="record-annotation-source"></div>
+        <div id="recordAnnotations" class="record-annotation-list"></div>
+      </div>
+    </section>
+  </div>
+</section>

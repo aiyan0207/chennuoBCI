@@ -1,0 +1,147 @@
+<section id="view-upload" class="view hidden">
+  <div class="upload-page">
+    <header class="pagehead upload-heading">
+      <div>
+        <h1>上传脑电记录</h1>
+        <div id="uploadProjectHint" class="sub">选择 EEG 文件后自动开始上传</div>
+      </div>
+        <button class="primary" onclick="backToProject()">‹ 返回项目</button>
+    </header>
+    <div class="upload-wizard">
+      <div class="wizard-steps" id="uploadSteps">
+        <div class="wizard-step active"><span>1</span><b>选择文件</b></div>
+        <i></i>
+        <div class="wizard-step"><span>2</span><b>补充参数</b></div>
+        <i></i>
+        <div class="wizard-step"><span>3</span><b>上传</b></div>
+        <i></i>
+        <div class="wizard-step"><span>4</span><b>完成</b></div>
+      </div>
+      <div id="uploadWorkflow">
+        <section id="uploadCard" class="upload-form-card">
+          <div class="upload-dropzone" id="uploadDropzone">
+            <div class="upload-cloud" aria-hidden="true">⇧</div>
+            <h2>拖放 EEG 文件到这里</h2>
+            <p>或选择文件浏览本地记录</p>
+            <div class="upload-pickers">
+              <label class="browse-button" for="csv">选择文件并上传</label
+              ><label class="browse-button secondary" for="mff"
+                >选择 EGI MFF 文件夹</label
+              >
+            </div>
+            <div
+              id="fileSelectionSummary"
+              class="file-selection"
+              aria-live="polite"
+            >
+              支持多文件格式同时选择主文件和配套文件
+            </div>
+            <small
+              >支持常见科研 EEG 格式及必要配套文件；单次上传上限 1 GB。</small
+            >
+          </div>
+          <div class="callout">
+            支持常见科研 EEG
+            文件：CSV、EDF/EDF+、BDF、GDF、BrainVision、EEGLAB、CNT、FIF、Curry、EGI、Eximia、Nicolet、Persyst、BCI2000、NEDF、SNIRF、KIT
+            和 Blackrock NSx。多文件格式请选择主文件及配套文件；EGI MFF
+            使用下方文件夹入口。CSV 需显式填写采样率和物理单位。最大单次上传 1
+            GB。
+          </div>
+          <div class="formgrid">
+            <!-- <div>
+              <label>EEG 主文件及配套文件</label
+              ><input
+                class="visually-hidden"
+                id="csv"
+                type="file"
+                multiple
+                onchange="updateFileSelection('files')"
+                accept=".csv,.edf,.bdf,.gdf,.vhdr,.eeg,.vmrk,.set,.fdt,.cnt,.fif,.cdt,.lay,.dat,.nwb,.egi,.nxe,.data,.nedf,.ns1,.ns2,.ns3,.ns4,.ns5,.ns6,.snirf,.con"
+              />
+            </div> -->
+            <!-- <div>
+              <label>EGI MFF 文件夹</label
+              ><input
+                class="visually-hidden"
+                id="mff"
+                type="file"
+                webkitdirectory
+                directory
+                multiple
+                onchange="updateFileSelection('mff')"
+              />
+            </div> -->
+             <div>
+              <label>显示名称</label><input id="filename" placeholder="可选" />
+            </div>
+             <div>
+              <label>项目文件夹</label
+              ><select id="folder"></select>
+            </div>
+            <div>
+              <label>采样率 (Hz，仅 CSV)</label
+              ><input id="rate" type="number" min="0.001" step="any" />
+            </div>
+            <div>
+              <label>物理单位 (仅 CSV)</label
+              ><input id="units" placeholder="例如 µV；未知时先确认" />
+            </div>
+           
+            <div id="selectedFiles" class="file-selection" aria-live="polite">
+              尚未选择文件
+            </div>
+            <div class="upload-auto-hint">
+              选择文件后会自动上传；CSV 填完采样率和单位后自动继续。
+            </div>
+            <div>
+              <button
+                id="uploadRetry"
+                class="hidden"
+                type="button"
+                onclick="uploadStrict()"
+              >
+                重试上传
+              </button>
+            </div>
+          </div>
+          <div
+            id="uploadmsg"
+            class="msg hidden"
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+          ></div>
+        </section>
+      </div>
+      <div
+        id="uploadingState"
+        class="uploading-state hidden"
+        role="status"
+        aria-live="polite"
+      >
+        <span class="upload-spinner" aria-hidden="true"></span>
+        <h2 id="uploadingTitle">正在上传并校验 EEG 文件…</h2>
+        <div
+          class="upload-progress-track"
+          role="progressbar"
+          aria-label="EEG 上传进度"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
+        >
+          <span id="uploadProgressBar"></span>
+        </div>
+        <p id="uploadProgressPercent">0%</p>
+      </div>
+      <div id="uploadComplete" class="upload-complete hidden">
+        <div class="complete-mark">✓</div>
+        <h2>上传成功</h2>
+        <p id="uploadCompleteText">EEG 记录已上传并通过文件校验。</p>
+        <div class="upload-complete-actions">
+          <button class="primary" onclick="backToProject()">返回项目</button
+          ><button class="secondary" onclick="uploadAnother()">继续上传</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

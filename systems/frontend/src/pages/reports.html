@@ -1,0 +1,23 @@
+<section id="view-reports" class="view hidden">
+  <div class="pagehead">
+    <div>
+      <h1>报告导出</h1>
+      <div class="sub">每次完成分析后，可在这里下载对应版本的中文报告。仅供科研与工程使用。</div>
+    </div>
+    <button id="refreshReports">刷新列表</button>
+  </div>
+  <section class="card">
+    <h2>脑电分析报告 <span class="badge" id="reportCount" hidden></span></h2>
+    <div id="reportState" class="empty" role="status"></div>
+    <div class="tablewrap" id="reportList" hidden>
+      <table aria-label="已完成的脑电分析">
+        <thead><tr><th>脑电记录</th><th>处理版本</th><th>分析完成时间</th><th>操作</th></tr></thead>
+        <tbody id="reportRows"></tbody>
+      </table>
+    </div>
+    <div class="toolbar" id="reportExtras" hidden>
+      <button onclick="downloadJSON()">下载当前分析 JSON</button>
+    </div>
+    <div id="reportMsg" class="sub" role="status"></div>
+  </section>
+</section>
