@@ -1,14 +1,14 @@
 <section id="view-recordings" class="view hidden">
   <div class="pagehead">
     <div><h1>脑电数据</h1><div class="sub">原始记录不可变；采样率、单位和通道类型按文件元数据读取，CSV 需手动填写。</div></div>
-    <button class="primary" onclick="navigateUpload(Number(folder.value)||null)">上传 EEG 文件</button>
+    <button class="primary" data-permission="recording.upload" onclick="navigateUpload(Number(folder.value)||null)">上传 EEG 文件</button>
   </div>
   <section class="card">
     <div class="toolbar"><input id="search" placeholder="搜索文件名或通道" oninput="resetRecordingsPage()"><select id="folderFilter" onchange="resetRecordingsPage()"><option value="">所有项目文件夹</option></select></div>
     <div id="fileTable" class="tablewrap"></div>
     <nav id="recordingsPagination" class="pagination" aria-label="记录列表分页"></nav>
   </section>
-  <section id="eventAssociationPanel" class="card event-association-panel">
+  <section data-permission="event.manage" id="eventAssociationPanel" class="card event-association-panel">
     <h2>关联事件标记</h2>
     <div id="eventSelectionInfo" class="sub">请在脑电数据列表前勾选一条记录。选择框外观为复选框，但同一时间只允许选择一条。</div>
     <div id="eventSourceInfo" class="callout event-source-info">选中记录后会先检查文件内及已有的事件标记。</div>

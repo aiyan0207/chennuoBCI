@@ -82,8 +82,9 @@
       </details>
       <div class="callout warning processing-limit"><strong>ICA 处理说明</strong><br>分析时会拟合
         ICA，并先生成成分头皮分布图；默认不自动删除成分。请结合波形和头皮分布人工勾选伪迹成分，再提交重算。ICA 拟合使用至少 1 Hz 高通副本；排除结果应用于当前滤波与参考后的派生信号。</div>
-      <div class="processing-actions"><button id="runAnalysis" class="primary" onclick="analyze()">运行预处理、ICA 与
-          ERP</button><button class="processing-results-hint" type="button" onclick="document.getElementById('processingResults').scrollIntoView({behavior:'smooth',block:'start'})"><span aria-hidden="true">↓</span> 点击下滑查看运行结果</button><span class="sub">生成派生结果，不覆盖原始记录</span></div>
+      <div class="processing-actions"><button data-permission="analysis.run" id="runAnalysis" class="primary" onclick="analyze()">运行预处理、ICA 与
+          ERP</button><button data-permission="analysis.read" class="processing-results-hint" type="button" onclick="document.getElementById('processingResults').scrollIntoView({behavior:'smooth',block:'start'})"><span aria-hidden="true">↓</span> 点击下滑查看运行结果</button><span class="sub">生成派生结果，不覆盖原始记录</span></div>
+      <div id="planHint" class="callout warning" hidden>当前账号可预览信号。如需运行分析，请联系管理员检查软件版本等级和角色权限。</div>
       <div id="analysisProgress" class="analysis-progress hidden" role="status" aria-live="polite">
         <div class="row between"><strong id="analysisProgressTitle">准备分析</strong><span
             id="analysisProgressPercent">0%</span></div>
@@ -149,15 +150,15 @@
       <div class="sub">选择记录后显示内嵌与已关联的事件。</div>
     </div>
   </section>
-  <section id="processingResults" class="processing-results">
+  <section data-permission="analysis.read" id="processingResults" class="processing-results">
     <div class="pagehead">
       <div>
         <h2>分析结果</h2>
         <div class="sub">当前记录：<strong id="processingResultFile">未选择</strong></div>
         <div class="sub">运行后查看预处理记录、质量摘要、ERP、频谱和频带功率。</div>
       </div>
-      <div class="row result-toolbar"><button onclick="downloadJSON()">下载分析结果 JSON</button><button
-          onclick="downloadBandCSV()">下载频带功率 CSV</button><span id="resultVersion" class="status">尚无结果</span></div>
+      <div class="row result-toolbar"><button data-permission="analysis.export" onclick="downloadJSON()">下载分析结果 JSON</button><button
+          data-permission="analysis.export" onclick="downloadBandCSV()">下载频带功率 CSV</button><span id="resultVersion" class="status">尚无结果</span></div>
     </div>
     <div id="resultEmpty" class="card empty">分析完成或失败后，结果和可用的部分输出会显示在这里。</div>
     <div id="resultPanel" class="hidden">
@@ -166,7 +167,7 @@
           <div>
             <h2 id="resultStatusTitle">分析失败</h2>
             <p id="resultFailureMessage" class="sub"></p>
-          </div><button onclick="navigate('processing')">返回数据预处理</button>
+          </div><button data-permission="processing.read" onclick="navigate('processing')">返回数据预处理</button>
         </div>
         <div id="resultFailureDetails" class="result-failure-details"></div>
       </section>
@@ -194,7 +195,7 @@
           <div>
             <h2>ICA 独立成分分布</h2>
             <div id="icaMeta" class="sub">运行分析后展示成分头皮图；请依据数据证据选择需排除的成分。</div>
-          </div><button id="icaApplyExclusions" class="primary" type="button" onclick="applyICAExclusions()"
+          </div><button data-permission="analysis.run" id="icaApplyExclusions" class="primary" type="button" onclick="applyICAExclusions()"
             disabled>应用所选成分并重算</button>
         </div>
         <div id="icaComponents" class="ica-components">

@@ -6,6 +6,7 @@
 /systems/*
 !/systems/*.md
 !/systems/requirements.txt
+!/systems/requirements-test.txt
 !/systems/eeg_analysis/
 !/systems/frontend/
 !/systems/tests/

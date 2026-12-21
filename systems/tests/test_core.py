@@ -68,5 +68,8 @@ def test_event_related_preprocessing_baseline_rejection_and_raw_immutability():
     assert erp["preprocessing"]["interpolated_channels"]==["Cz"]
     baseline=[value for time,value in zip(erp["time_seconds"],group["channels"]["C3"]) if -.2<=time<=0]
     assert abs(float(np.mean(baseline)))<1e-9
-    assert erp["preprocessing"]["ica"]=="not applied"
+    ica = erp["preprocessing"]["ica"]
+    assert ica["method"] == "infomax"
+    assert ica["components"] == erp["ica"]["component_count"] > 0
+    assert ica["excluded_components"] == []
     assert np.array_equal(rec.data,original) and not np.array_equal(processed.data,original)

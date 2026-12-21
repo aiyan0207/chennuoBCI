@@ -11,12 +11,12 @@
     <div id="reportState" class="empty" role="status"></div>
     <div class="tablewrap" id="reportList" hidden>
       <table aria-label="已完成的脑电分析">
-        <thead><tr><th>脑电记录</th><th>处理版本</th><th>分析完成时间</th><th>操作</th></tr></thead>
+        <thead><tr><th>脑电记录</th><th>处理版本</th><th>分析完成时间</th><th data-permission="report.download">操作</th></tr></thead>
         <tbody id="reportRows"></tbody>
       </table>
     </div>
-    <div class="toolbar" id="reportExtras" hidden>
-      <button onclick="downloadJSON()">下载当前分析 JSON</button>
+    <div class="toolbar" data-permission="analysis.export" id="reportExtras" hidden>
+      <button data-permission="analysis.export" onclick="downloadJSON()">下载当前分析 JSON</button>
     </div>
     <div id="reportMsg" class="sub" role="status"></div>
   </section>

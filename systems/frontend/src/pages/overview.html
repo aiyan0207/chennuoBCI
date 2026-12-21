@@ -5,25 +5,25 @@
       <p>创建项目，导入 EEG 记录，并在一个工作区中完成检查与分析。</p>
     </div>
     <div class="workflow-grid">
-      <article class="workflow-card" onclick="newFolder()">
+      <article class="workflow-card" data-permission="project.create" onclick="newFolder()">
         <span class="workflow-icon">📁</span
         ><span class="workflow-step">01</span>
         <h2>创建项目</h2>
         <p>按研究主题整理脑电记录</p>
       </article>
-      <article class="workflow-card" onclick="startUpload()">
+      <article class="workflow-card" data-permission="recording.upload" onclick="startUpload()">
         <span class="workflow-icon workflow-upload-icon" aria-hidden="true"><svg viewBox="0 0 44 44" focusable="false"><defs><linearGradient id="uploadBlue" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#62b9ff"/><stop offset="1" stop-color="#2785f4"/></linearGradient></defs><rect x="1" y="1" width="42" height="42" rx="8" fill="url(#uploadBlue)"/><path d="M22 9.5 12.5 19h5.8v15h7.4V19h5.8L22 9.5Z" fill="#fff"/></svg></span
         ><span class="workflow-step">02</span>
         <h2>上传 EEG</h2>
         <p>选择记录和必要的配套文件</p>
       </article>
-      <article class="workflow-card" onclick="navigate('processing')">
+      <article class="workflow-card" data-permission="processing.read" onclick="navigate('processing')">
         <span class="workflow-icon">🧠</span
         ><span class="workflow-step">03</span>
         <h2>运行分析</h2>
         <p>核对通道与处理参数后运行</p>
       </article>
-      <article class="workflow-card" onclick="navigate('results')">
+      <article class="workflow-card" data-permission="analysis.read" onclick="navigate('results')">
         <span class="workflow-icon">📊</span
         ><span class="workflow-step">04</span>
         <h2>查看结果</h2>
@@ -49,7 +49,7 @@
         <h2>我的项目</h2>
         <p>每个项目对应一个文件夹，可单独查看和上传记录。</p>
       </div>
-      <button class="primary project-create" onclick="newFolder()">
+      <button class="primary project-create" data-permission="project.create" onclick="newFolder()">
         <span aria-hidden="true">＋</span> 新建项目
       </button>
     </div>

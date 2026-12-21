@@ -1,4 +1,5 @@
 import { api } from './api/client.js'
+import { renderAdmin } from './admin.js'
 import { initRouter, navigateTo, resolveRoute } from './router.js'
 import { mountPages } from './pages/index.js'
 mountPages()
@@ -162,23 +163,121 @@ var files = [],
   rawEegOrder = [],
   rawEegDuration = 0,
   rawEegTimer = null
+let accountInfo = null
+let entitlementTimer
+const menu = document.getElementById('accountMenu')
+const toggle = document.getElementById('accountToggle')
+const panel = document.getElementById('accountPanel')
+const adminLink = document.getElementById('adminLink')
+const can = permission => accountInfo?.permissions.includes(permission)
+const pagePermissions = {
+  overview: 'project.read', recordings: 'recording.read', recording: 'recording.read',
+  upload: 'recording.upload', quality: 'quality.read', processing: 'processing.read',
+  results: 'analysis.read', reports: 'report.read'
+}
+function canOpen (page) {
+  return page === 'admin' ? accountInfo.role === 'admin' : can(pagePermissions[page])
+}
+function applyPermissions (root) {
+  root.querySelectorAll('[data-permission]').forEach(el => {
+    el.classList.toggle('permission-denied', !can(el.dataset.permission))
+  })
+}
+
+function setMenu (open) {
+  panel.hidden = !open
+  toggle.setAttribute('aria-expanded', String(open))
+}
+toggle.addEventListener('click', () => {
+  setMenu(panel.hidden)
+  if (!panel.hidden) refreshAccount()
+})
+document.addEventListener('click', event => {
+  if (!menu.contains(event.target) || event.target.closest('#accountPanel a')) setMenu(false)
+})
+menu.addEventListener('focusout', event => {
+  if (!menu.contains(event.relatedTarget)) setMenu(false)
+})
+menu.addEventListener('keydown', event => {
+  if (event.key === 'Escape') {
+    setMenu(false)
+    toggle.focus()
+  }
+})
+window.addEventListener('session-expired', () => {
+  if (accountInfo) location.reload()
+})
+
+function applyAccount (user) {
+  const previous = accountInfo
+  if (previous && (user.id !== previous.id || user.role !== previous.role ||
+      user.permissions.join() !== previous.permissions.join())) {
+    location.reload()
+    return
+  }
+  accountInfo = user
+  document.querySelectorAll('.nav [data-view]').forEach(el => {
+    el.classList.toggle('permission-denied', !canOpen(el.dataset.view))
+  })
+  applyPermissions(app)
+  topuser.textContent = sideuser.textContent = user.username
+  adminLink.hidden = user.role !== 'admin'
+  document.getElementById('accountIdentity').textContent = user.username + (adminLink.hidden ? '' : ' · 管理员')
+  const now = user.server_time ?? Date.now() / 1000
+  const deadlines = [user.expires_at, user.plan_expires_at, user.purchase?.expires_at].filter(t => t > now)
+  clearTimeout(entitlementTimer)
+  if (deadlines.length) {
+    entitlementTimer = setTimeout(refreshAccount, Math.min(2147483647, (Math.min(...deadlines) - now) * 1000 + 500))
+  }
+  const format = stamp => new Date(stamp * 1000).toLocaleString('zh-CN')
+  const details = document.getElementById('accountPlan')
+  details.replaceChildren()
+  const line = text => {
+    const el = document.createElement('div')
+    el.textContent = text
+    details.append(el)
+    return el
+  }
+  line(user.role_name + ' · ' + (user.effective_plan_name || user.effective_plan))
+  if (user.purchase) line(user.purchase.package_name + ' 至 ' + format(user.purchase.expires_at))
+  else if (user.plan_expires_at > now) line('软件版本等级有效至 ' + format(user.plan_expires_at))
+  const validity = line(user.expires_at ? '账号有效至 ' + format(user.expires_at) : '账号长期有效')
+  if (user.expires_at && user.expires_at - now <= 7 * 86400) {
+    validity.style.color = user.expires_at - now <= 3 * 86400 ? 'var(--danger)' : '#925300'
+  }
+  document.getElementById('planHint').hidden = can('analysis.run')
+  if (!can('analysis.run') || !selected) runAnalysis.disabled = true
+}
+async function refreshAccount () {
+  if (!accountInfo) return
+  try { applyAccount(await api('/api/me', { cache: 'no-store' })) } catch (err) {
+    document.getElementById('accountPlan').textContent = '暂时无法更新账号状态'
+  }
+}
+window.addEventListener('focus', refreshAccount)
+window.addEventListener('permissions-changed', refreshAccount)
+
 function authAction (kind) {
   api('/api/' + kind, {
     method: 'POST',
     body: JSON.stringify({ username: username.value, password: password.value })
   })
     .then(function (x) {
-      start(x.username)
+      start(x)
     })
     .catch(function (e) {
       showMsg('authmsg', e.message, true)
     })
 }
 function start (user) {
+  if (!Array.isArray(user.permissions)) {
+    auth.classList.remove('hidden')
+    showMsg('authmsg', '后端尚未提供账号权限，请重启新版后端后重新登录。', true)
+    return
+  }
+  applyAccount(user)
   auth.classList.add('hidden')
   app.classList.remove('hidden')
-  topuser.textContent = user
-  sideuser.textContent = user
   refresh()
     .then(routeFromLocation)
     .catch(function () {
@@ -208,7 +307,9 @@ function showMsg (id, text, error) {
   el.classList.toggle('error', !!error)
 }
 function refresh () {
-  return Promise.all([api('/api/files'), api('/api/folders')]).then(function (
+  const needFolders = can('project.read') || can('recording.read')
+  const needFiles = can('recording.read') || can('processing.read') || can('quality.read')
+  return Promise.all([needFiles ? api('/api/files') : [], needFolders ? api('/api/folders') : []]).then(function (
     a
   ) {
     files = a[0]
@@ -972,6 +1073,7 @@ function fileRows (list) {
   )
 }
 function renderFiles () {
+  if (!can('recording.read')) return
   var q = ((search && search.value) || '').toLowerCase(),
     fid = folderFilter && folderFilter.value
   var list = files.filter(function (f) {
@@ -986,6 +1088,11 @@ function renderFiles () {
   recordingsPage = Math.min(recordingsPage, pageCount)
   var start = (recordingsPage - 1) * recordingsPageSize
   fileTable.innerHTML = fileRows(list.slice(start, start + recordingsPageSize))
+  if (!can('event.manage')) {
+    fileTable.querySelectorAll('.file-select-cell, .file-select-heading').forEach(el => el.remove())
+    fileTable.querySelectorAll('tr[onclick]').forEach(el => { el.removeAttribute('onclick'); el.style.cursor = 'default' })
+  }
+  if (!can('processing.read')) fileTable.querySelectorAll('.process-action').forEach(el => el.remove())
   var pager = document.getElementById('recordingsPagination')
   if (pager) pager.innerHTML = list.length
     ? renderPaginationMarkup(recordingsPage, pageCount, recordingsPageSize, list.length)
@@ -1033,6 +1140,7 @@ function renderPaginationMarkup (current, pageCount, pageSize, total) {
   }).join('') + '<button class="pagination-arrow" aria-label="下一页" ' + (current >= pageCount ? 'disabled' : '') + ' onclick="changeRecordingsPage(1)">›</button></div><div class="pagination-tools"><label class="pagination-size-label"><select aria-label="每页条数" onchange="changeRecordingsPageSize(this.value)"><option value="10" ' + (pageSize === 10 ? 'selected' : '') + '>10 条/页</option><option value="20" ' + (pageSize === 20 ? 'selected' : '') + '>20 条/页</option><option value="50" ' + (pageSize === 50 ? 'selected' : '') + '>50 条/页</option></select></label><label class="pagination-jump-label" for="recordingsPageJump">跳至</label><input id="recordingsPageJump" class="pagination-jump" type="number" min="1" max="' + pageCount + '" value="' + current + '" aria-label="跳转到页码" onchange="jumpRecordingsPage()" onkeydown="if(event.key===\'Enter\')jumpRecordingsPage()"><span>页</span></div><span class="pagination-count">共 <span class="pagination-count-num">' + total + '</span> 条记录</span>'
 }
 function toggleEventRecord (id, event) {
+  if (!can('event.manage')) return
   if (event) event.stopPropagation()
   eventSelectedId = Number(eventSelectedId) === Number(id) ? null : Number(id)
   eventMsg.classList.add('hidden')
@@ -1149,22 +1257,20 @@ function renderProjects () {
   var host = document.getElementById('projectList')
   if (!host) return
   if (!folders.length) {
+    if (!can('project.create')) {
+      host.textContent = '暂无项目'
+      return
+    }
     host.innerHTML =
       '<div class="project-empty"><div><div class="project-empty-icon">📂</div><h3>还没有项目</h3><p>创建第一个项目，再将 EEG 文件上传到对应项目中。</p><button class="primary" onclick="newFolder()">创建第一个项目</button></div></div>'
     return
   }
-  var counts = Object.create(null)
-  files.forEach(function (x) {
-    if (x.folder == null) return
-    var key = String(x.folder)
-    counts[key] = (counts[key] || 0) + 1
-  })
   host.innerHTML =
     '<div class="project-grid">' +
     folders
       .map(function (f) {
         var id = String(f.id),
-          count = counts[id] || 0,
+          count = f.record_count || 0,
           created = Number(f.created),
           date =
             isFinite(created) && created > 0
@@ -1188,9 +1294,15 @@ function renderProjects () {
       })
       .join('') +
     '</div>'
+  if (!can('recording.upload')) host.querySelectorAll('button').forEach(el => el.remove())
+  if (!can('recording.read')) host.querySelectorAll('.project-card').forEach(el => {
+    for (const attr of ['onclick', 'onkeydown', 'tabindex', 'aria-label']) el.removeAttribute(attr)
+    el.style.cursor = 'default'
+  })
 }
 function startUpload () {
   if (!folders.length) {
+    if (!can('project.create')) return navigateUpload(null)
     newFolder()
     return
   }
@@ -1215,6 +1327,11 @@ function openProject (id, event) {
   navigateUpload(id)
 }
 function newFolder () {
+  if (!can('project.create')) return
+  if (!can('recording.upload')) {
+    folderNameHelp.textContent = '创建后可在项目总览中查看。'
+    createFolderButton.textContent = '创建项目'
+  }
   var d = document.getElementById('folderDialog'),
     m = document.getElementById('folderDialogMsg')
   m.textContent = ''
@@ -1265,7 +1382,7 @@ function createFolderFromDialog (event) {
     .then(function (created) {
       return refresh().then(function () {
         document.getElementById('folderDialog').close()
-        navigateUpload(created.id)
+        if (can('recording.upload')) navigateUpload(created.id)
       })
     })
     .catch(function (error) {
@@ -1274,10 +1391,11 @@ function createFolderFromDialog (event) {
     })
     .finally(function () {
       button.disabled = false
-      button.textContent = '创建并继续'
+      button.textContent = can('recording.upload') ? '创建并继续' : '创建项目'
     })
 }
-function renderRoute (view, projectId, fileId) {
+function renderRoute (view, projectId, fileId, tab) {
+  setMenu(false)
   var previousView = currentView
   if (view === 'upload' && previousView !== 'upload') {
     uploadWorkflow.classList.remove('hidden')
@@ -1305,7 +1423,11 @@ function renderRoute (view, projectId, fileId) {
     x.classList.toggle('active', x.getAttribute('data-view') === navView)
   })
   var nav = document.querySelector('.nav button[data-view="' + navView + '"]')
-  crumb.textContent = nav.querySelector('.label').textContent
+  crumb.textContent = nav?.querySelector('.label').textContent || '管理后台'
+  if (view === 'admin') {
+    renderAdmin(tab, accountInfo)
+    return
+  }
   if (view === 'reports') loadReports()
   if (projectId) {
     var project = folders.find(function (f) {
@@ -1346,7 +1468,15 @@ function renderRoute (view, projectId, fileId) {
   }
 }
 function routeFromLocation (route) {
+  if (!accountInfo) return
+  if (route) refreshAccount()
   route = route || resolveRoute()
+  if (!canOpen(route.name)) {
+    const first = ['overview', 'recordings', 'quality', 'processing', 'reports', 'admin'].find(canOpen)
+    if (!first) return renderRoute('unavailable')
+    navigateTo(first === 'overview' ? 'home' : first)
+    return
+  }
   if (route.name === 'results') {
     navigateTo('processing')
     setTimeout(function () {
@@ -1355,9 +1485,10 @@ function routeFromLocation (route) {
     }, 80)
     return
   }
-  renderRoute(route.name, route.projectId, route.fileId)
+  renderRoute(route.name, route.projectId, route.fileId, route.tab)
 }
 function navigate (view) {
+  if (!canOpen(view)) return
   if (view === 'results') {
     navigateTo('processing')
     setTimeout(function () {
@@ -1384,7 +1515,7 @@ function navigateUpload (id) {
 function backToProject () {
   var id = Number(folder.value) || null
   if (id) navigateProject(id)
-  else navigate('overview')
+  else navigate('recordings')
 }
 function renderUploadSteps (active) {
   var steps = Array.from(document.querySelectorAll('#uploadSteps .wizard-step'))
@@ -1698,6 +1829,7 @@ function renderPreflight () {
   updateProcessingChecks()
 }
 function loadPreflight () {
+  if (!can('processing.read')) return
   if (lastDetail && Number(lastDetail.id) === Number(selected)) {
     renderPreflight()
     initializeRawEeg(selected, lastDetail.metadata || {})
@@ -1771,7 +1903,7 @@ function qualityConfigLabel (version) {
   return String(version || '未知').replace(/^draft-(.+)$/i, '草案 $1')
 }
 function renderQuality () {
-  if (!lastDetail) return
+  if (!can('quality.read') || !lastDetail?.quality) return
   var q = lastDetail.quality
   qualityPanel.innerHTML =
     '<div class="row between"><div><div style="font-size:30px;font-weight:700;color:var(--blue)">' +
@@ -2343,13 +2475,14 @@ function updateProcessingChecks () {
           : '当前没有可用事件，运行后仍可查看预处理和频谱结果，但不会生成 ERP。') +
         '</div>')
   runAnalysis.disabled =
-    !valid ||
+    !can('analysis.run') || !valid ||
     !!(
       analysisByFile[selected] && analysisByFile[selected].status === 'running'
     )
   return valid
 }
 async function analyze (icaExclude) {
+  if (!can('analysis.run')) return showMsg('procmsg', '当前账号没有运行分析权限。', true)
   if (!selected) return showMsg('procmsg', '请先选择一条记录。', true)
   if (!updateProcessingChecks())
     return showMsg('procmsg', '请先修正运行前检查中标出的参数问题。', true)
@@ -3632,6 +3765,7 @@ async function loadReports () {
       name.append(detail)
       row.insertCell().textContent = item.derived_version || '未提供'
       row.insertCell().textContent = new Date(item.finished_at * 1000).toLocaleString('zh-CN')
+      if (!can('report.download')) continue
       const button = document.createElement('button')
       button.textContent = '下载 PDF'
       button.className = 'primary'
@@ -3672,7 +3806,17 @@ async function downloadReport (item, button) {
   }
 }
 
-function downloadJSON () {
+async function canExport () {
+  try {
+    const user = await api('/api/me', { cache: 'no-store' })
+    if (user.id === accountInfo.id && user.permissions.includes('analysis.export')) return true
+    applyAccount(user)
+    alert('当前账号没有导出分析明细的权限。')
+  } catch (err) { alert(err.message) }
+  return false
+}
+async function downloadJSON () {
+  if (!await canExport()) return
   var output = lastAnalysis || lastFailureReport
   if (!output) {
     if (reportMsg) reportMsg.textContent = '尚无分析结果。'
@@ -3692,7 +3836,8 @@ function downloadJSON () {
   URL.revokeObjectURL(a.href)
   if (reportMsg) reportMsg.textContent = '已导出当前分析结果 JSON。'
 }
-function downloadBandCSV () {
+async function downloadBandCSV () {
+  if (!await canExport()) return
   var data = lastAnalysis || lastFailureReport
   if (!data) {
     if (reportMsg) reportMsg.textContent = '尚无分析结果。'
@@ -3817,7 +3962,7 @@ units.addEventListener('input', autoUploadCsv)
 initRouter(routeFromLocation)
 api('/api/me')
   .then(function (x) {
-    start(x.username)
+    start(x)
   })
   .catch(function () {
     auth.classList.remove('hidden')

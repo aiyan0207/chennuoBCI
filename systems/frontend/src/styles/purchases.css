@@ -1,0 +1,25 @@
+#view-admin .purchase-status {
+  display:inline-block;
+  border-radius:var(--radius-sm);
+  padding:4px 8px;
+  color:var(--muted);
+  background:var(--surface-soft);
+}
+#view-admin .purchase-status[data-active=true] {
+  color:var(--brand);
+  background:var(--brand-soft);
+}
+#view-admin dialog .purchase-verified {
+  display:flex;
+  align-items:center;
+  gap:8px;
+  margin:16px 0;
+  cursor:pointer;
+}
+#view-admin dialog .purchase-verified input {
+  flex:none;
+  width:16px;
+  height:16px;
+  margin:0;
+  accent-color:var(--brand);
+}

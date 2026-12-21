@@ -1,4 +1,5 @@
 const routes = [
+  { name: "admin", pattern: /^#\/admin(?:\/(users|roles|permissions|plans|packages|orders|audit))?$/ },
   { name: "overview", pattern: /^#\/(?:home)?$/ },
   { name: "recordings", pattern: /^#\/recordings$/ },
   { name: "quality", pattern: /^#\/quality$/ },
@@ -14,6 +15,7 @@ const routes = [
 export function resolveRoute(hash = window.location.hash || "#/home") {
   for (const route of routes) {
     const match = hash.match(route.pattern);
+    if (match && route.name === "admin") return { name: "admin", tab: match[1] || "users" };
     if (match) return { name: route.name, projectId: route.projectParam ? Number(match[1]) : null,
       fileId: route.fileParam ? Number(match[1]) : null };
   }

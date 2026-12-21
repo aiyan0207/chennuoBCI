@@ -8,6 +8,8 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from . import server as storage
+from .admin import register_admin
+from .purchases import apply_purchase
 from .core import EEGError, load_recording, quality_report, filter_recording, psd, bandpower, align_events, preprocess_event_related
 
 app=FastAPI(title="EEG Research Analysis API",version="0.1.0",
@@ -26,10 +28,42 @@ FRONTEND_DIST=storage.ROOT/"frontend"/"dist"
 if (FRONTEND_DIST/"assets").is_dir():
     app.mount("/assets",StaticFiles(directory=FRONTEND_DIST/"assets"),name="frontend-assets")
 
-def current_user(request: Request) -> int:
-    uid=storage.verify(request.cookies.get("eeg_session",""))
-    if not uid: raise HTTPException(401,"请先登录")
-    return uid
+def account(uid, version=None):
+    with closing(storage.connect()) as db:
+        db.execute("BEGIN")
+        row = db.execute("""SELECT id, username, role, plan, plan_expires_at, status, session_version,
+                            permission_id, starts_at, expires_at FROM users WHERE id=?""", (uid,)).fetchone()
+        if row:
+            row = apply_purchase(db, dict(row))
+            plan_id = storage.effective_plan(row)
+            plan = db.execute("SELECT name FROM software_plans WHERE id=?", (plan_id,)).fetchone()
+            row = {**row, "permissions": storage.user_permissions(db, row, plan_id=plan_id),
+                   "role_name": storage.role_name(db, row), "effective_plan": plan_id,
+                   "effective_plan_name": plan[0] if plan else "未知版本"}
+    if not row or storage.account_state(row) != "active" or (version is not None and version != row["session_version"]):
+        raise HTTPException(401, "登录已失效，请重新登录")
+    return row
+
+def profile(row):
+    return {**{k: row[k] for k in ("id", "username", "role", "role_name", "plan", "plan_expires_at", "starts_at", "expires_at")},
+            "server_time": time.time(),
+            "effective_plan": row["effective_plan"], "effective_plan_name": row["effective_plan_name"],
+            "permissions": row["permissions"], "purchase": row.get("purchase")}
+
+def current_user(request: Request, *any_of: str) -> int:
+    session = storage.verify(request.cookies.get("eeg_session", ""))
+    if not session:
+        raise HTTPException(401, "请先登录")
+    request.state.account = account(*session)
+    if any_of and not set(any_of).intersection(request.state.account["permissions"]):
+        raise HTTPException(403, "当前账号没有此操作权限，请联系管理员")
+    return request.state.account["id"]
+
+def require_analysis(row):
+    if "analysis.run" not in profile(row)["permissions"]:
+        raise HTTPException(403, "当前账号未开放运行分析权限，请联系管理员。")
+
+register_admin(app, current_user)
 
 async def payload(request: Request) -> dict[str,Any]:
     try:
@@ -45,27 +79,29 @@ def home():
     return FileResponse(built if built.is_file() else source)
 
 @app.get("/api/me")
-def me(request: Request):
-    uid=current_user(request); c=storage.connect()
-    row=c.execute("select username from users where id=?",(uid,)).fetchone(); c.close()
-    if not row: raise HTTPException(401,"会话无效")
-    return {"username":row["username"]}
+def me(request: Request, response: Response):
+    current_user(request)
+    response.headers["Cache-Control"] = "no-store"
+    return profile(request.state.account)
 
 @app.post("/api/register")
 async def register(request: Request,response: Response):
     d=await payload(request); username=str(d.get("username","")).strip(); password=str(d.get("password",""))
+    if d.keys() - {"username","password"}: raise HTTPException(400,"注册只接受用户名和密码")
     if len(username)<3 or len(password)<8: raise HTTPException(400,"用户名至少 3 个字符，密码至少 8 位")
     salt=secrets.token_hex(16); ph=hashlib.pbkdf2_hmac("sha256",password.encode(),salt.encode(),180000).hex()
     c=storage.connect()
     try:
-        cur=c.execute("insert into users(username,salt,password_hash) values(?,?,?)",(username,salt,ph)); c.commit()
+        now = time.time()
+        cur=c.execute("insert into users(username,salt,password_hash,created_at,last_login_at,permission_id) values(?,?,?,?,?,?)",
+                      (username,salt,ph,now,now,storage.default_role_id(c))); c.commit()
     except Exception as e:
         c.close()
         if "UNIQUE" in str(e): raise HTTPException(409,"用户名已存在")
         raise
     uid=cur.lastrowid; c.close()
-    response.set_cookie("eeg_session",storage.token(uid),httponly=True,samesite="strict",max_age=86400)
-    return {"username":username}
+    response.set_cookie("eeg_session",storage.token(uid,0),httponly=True,samesite="strict",max_age=86400)
+    return profile(account(uid,0))
 
 @app.post("/api/login")
 async def login(request: Request,response: Response):
@@ -74,8 +110,13 @@ async def login(request: Request,response: Response):
     if not row: raise HTTPException(401,"用户名或密码错误")
     ph=hashlib.pbkdf2_hmac("sha256",password.encode(),row["salt"].encode(),180000).hex()
     if not hmac.compare_digest(ph,row["password_hash"]): raise HTTPException(401,"用户名或密码错误")
-    response.set_cookie("eeg_session",storage.token(row["id"]),httponly=True,samesite="strict",max_age=86400)
-    return {"username":username}
+    state = storage.account_state(row)
+    if state != "active":
+        raise HTTPException(403, {"pending": "账号尚未生效", "expired": "账号已到期，请联系管理员续期"}.get(state, "账号已停用，请联系管理员"))
+    with closing(storage.connect()) as db, db:
+        db.execute("UPDATE users SET last_login_at=? WHERE id=?", (time.time(), row["id"]))
+    response.set_cookie("eeg_session",storage.token(row["id"],row["session_version"]),httponly=True,samesite="strict",max_age=86400)
+    return profile(account(row["id"], row["session_version"]))
 
 @app.post("/api/logout")
 def logout(response: Response):
@@ -84,13 +125,15 @@ def logout(response: Response):
 
 @app.get("/api/folders")
 def folders(request: Request):
-    uid=current_user(request); c=storage.connect()
-    rows=c.execute("select id,name,created from folders where owner=? order by id desc",(uid,)).fetchall(); c.close()
+    uid=current_user(request, "project.read", "recording.read"); c=storage.connect()
+    rows=c.execute("""SELECT p.id,p.name,p.created,count(f.id) AS record_count
+        FROM folders p LEFT JOIN files f ON f.folder=p.id AND f.owner=p.owner
+        WHERE p.owner=? GROUP BY p.id ORDER BY p.id DESC""",(uid,)).fetchall(); c.close()
     return [dict(r) for r in rows]
 
 @app.post("/api/folders",status_code=201)
 async def create_folder(request: Request):
-    uid=current_user(request); d=await payload(request); name=str(d.get("name","")).strip()
+    uid=current_user(request, "project.create"); d=await payload(request); name=str(d.get("name","")).strip()
     if not name or len(name)>80: raise HTTPException(400,"文件夹名称不能为空且不超过 80 字")
     c=storage.connect()
     if c.execute("select 1 from folders where owner=? and lower(trim(name))=lower(?)",(uid,name)).fetchone():
@@ -101,7 +144,11 @@ async def create_folder(request: Request):
 
 @app.get("/api/files")
 def files(request: Request):
-    uid=current_user(request); c=storage.connect()
+    uid=current_user(request, "recording.read", "quality.read", "processing.read")
+    if "recording.read" not in request.state.account["permissions"]:
+        with closing(storage.connect()) as db:
+            return [dict(r) for r in db.execute("SELECT id,name FROM files WHERE owner=? ORDER BY id DESC", (uid,))]
+    c=storage.connect()
     rows=c.execute("select f.id,f.folder,f.name,f.path,f.rate,f.units,f.checksum,f.metadata,f.created,exists(select 1 from events e where e.file_id=f.id and e.owner=f.owner) as has_persisted_event_link from files f where f.owner=? order by f.id desc",(uid,)).fetchall()
     result=[]
     for row in rows:
@@ -249,7 +296,7 @@ def _cleanup_expired_uploads() -> None:
 
 @app.post("/api/files",status_code=201)
 async def upload(request: Request):
-    uid=current_user(request)
+    uid=current_user(request, "recording.upload")
     try:
         async with request.form(max_files=MAX_UPLOAD_FILES,max_fields=50) as form:
             uploads=[item for item in form.getlist("files") if hasattr(item,"filename") and hasattr(item,"read")]
@@ -285,7 +332,7 @@ async def upload(request: Request):
 
 @app.post("/api/uploads",status_code=201)
 async def create_chunk_upload(request: Request):
-    uid=current_user(request); data=await payload(request)
+    uid=current_user(request, "recording.upload"); data=await payload(request)
     specs=data.get("files")
     if not isinstance(specs,list) or not specs or len(specs)>MAX_UPLOAD_FILES:
         raise HTTPException(400,"分片上传文件清单无效")
@@ -312,7 +359,7 @@ async def create_chunk_upload(request: Request):
 
 @app.get("/api/uploads/{upload_id}")
 def chunk_upload_status(upload_id: str,request: Request):
-    stage,manifest=_chunk_session(upload_id,current_user(request))
+    stage,manifest=_chunk_session(upload_id,current_user(request, "recording.upload"))
     files=[]
     for i,item in enumerate(manifest["files"]):
         folder=stage/"chunks"/str(i)
@@ -325,7 +372,7 @@ def chunk_upload_status(upload_id: str,request: Request):
 
 @app.put("/api/uploads/{upload_id}/files/{file_index}/chunks/{chunk_index}")
 async def receive_upload_chunk(upload_id: str,file_index: int,chunk_index: int,request: Request):
-    stage,manifest=_chunk_session(upload_id,current_user(request))
+    stage,manifest=_chunk_session(upload_id,current_user(request, "recording.upload"))
     if file_index<0 or file_index>=len(manifest["files"]): raise HTTPException(404,"上传文件索引无效")
     item=manifest["files"][file_index]; chunk_size=int(manifest["chunk_size"]); chunk_count=int(item["chunks"])
     if chunk_index<0 or chunk_index>=chunk_count: raise HTTPException(404,"分片索引无效")
@@ -352,7 +399,7 @@ async def receive_upload_chunk(upload_id: str,file_index: int,chunk_index: int,r
 
 @app.post("/api/uploads/{upload_id}/complete",status_code=201)
 async def complete_chunk_upload(upload_id: str,request: Request):
-    uid=current_user(request); stage,manifest=_chunk_session(upload_id,uid)
+    uid=current_user(request, "recording.upload"); stage,manifest=_chunk_session(upload_id,uid)
     names=[item["name"] for item in manifest["files"]]
     for i,item in enumerate(manifest["files"]):
         chunk_folder=stage/"chunks"/str(i); target=stage/"files"/Path(*PurePosixPath(item["name"]).parts)
@@ -381,7 +428,7 @@ def owned_file(fid: int,uid: int):
 
 @app.get("/api/files/{fid}")
 def file_detail(fid: int,request: Request):
-    row=owned_file(fid,current_user(request))
+    row=owned_file(fid,current_user(request, "recording.read", "quality.read", "processing.read"))
     try:
         rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
         file_size=Path(row["path"]).stat().st_size
@@ -393,14 +440,19 @@ def file_detail(fid: int,request: Request):
     embedded_events=rec.embedded_events
     event_source="embedded" if embedded_events else "linked" if linked_events else "none"
     displayed_events=embedded_events if embedded_events else linked_events
+    if "recording.read" not in request.state.account["permissions"]:
+        detail = {"id": row["id"], "quality": quality_report(rec)}
+        if "processing.read" in request.state.account["permissions"]:
+            detail["metadata"] = rec.metadata()
+        return detail
     return {"id":row["id"],"name":row["name"],"created":row["created"],"file_size_bytes":file_size,
-            "metadata":rec.metadata(),"quality":quality_report(rec),
+            "metadata":rec.metadata(),"quality":quality_report(rec) if {"processing.read", "quality.read"}.intersection(request.state.account["permissions"]) else None,
             "embedded_events":embedded_events,"linked_events":linked_events,
             "displayed_events":displayed_events,"event_annotation_source":event_source}
 
 @app.get("/api/files/{fid}/signal")
 def signal_preview(fid: int,request: Request,channel: str | None=None,channels: str | None=None,start: float=0,end: float | None=None,points: int=1800,highpass: float | None=None,lowpass: float | None=None,notch: float | None=None,reference: str="recorded"):
-    row=owned_file(fid,current_user(request))
+    row=owned_file(fid,current_user(request, "processing.read"))
     try:
         import numpy as np
         rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
@@ -449,7 +501,7 @@ def signal_preview(fid: int,request: Request,channel: str | None=None,channels: 
 
 @app.post("/api/files/{fid}/events",status_code=201)
 async def link_events(fid: int,request: Request):
-    uid=current_user(request); row=owned_file(fid,uid); d=await payload(request)
+    uid=current_user(request, "event.manage"); row=owned_file(fid,uid); d=await payload(request)
     try:
         rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
         offset=float(d.get("offset_seconds",0))
@@ -460,7 +512,7 @@ async def link_events(fid: int,request: Request):
 
 @app.post("/api/files/{fid}/events/import")
 async def import_event_bdf(fid: int,request: Request):
-    uid=current_user(request); owned_file(fid,uid)
+    uid=current_user(request, "event.manage"); owned_file(fid,uid)
     try:
         async with request.form(max_files=1,max_fields=4) as form:
             event_file=form.get("event_file")
@@ -499,7 +551,7 @@ async def import_event_bdf(fid: int,request: Request):
 
 @app.get("/api/files/{fid}/events")
 def get_file_events(fid: int,request: Request):
-    uid=current_user(request);row=owned_file(fid,uid)
+    uid=current_user(request, "recording.read", "processing.read");row=owned_file(fid,uid)
     try: rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
     except Exception as e: raise HTTPException(422,str(e))
     c=storage.connect();saved=c.execute("select payload,created from events where file_id=? and owner=? order by created desc limit 1",(fid,uid)).fetchone();c.close()
@@ -510,7 +562,8 @@ def get_file_events(fid: int,request: Request):
 
 @app.post("/api/files/{fid}/analyze")
 async def analyze(fid: int,request: Request,background_tasks: BackgroundTasks):
-    uid=current_user(request); row=owned_file(fid,uid); d=await payload(request)
+    uid=current_user(request, "analysis.run"); row=owned_file(fid,uid); d=await payload(request)
+    require_analysis(account(uid, request.state.account["session_version"]))
     if d.get("background") is True:
         job_id=uuid.uuid4().hex
         job={"job_id":job_id,"file_id":fid,"owner":uid,"status":"queued","progress":0,
@@ -586,6 +639,7 @@ def _run_analysis_job(job_id,fid,uid,row,d):
                 job.update(status="running",progress=value,stage=stage,message=message,
                             source_metadata=state.get("source_metadata"),partial_result=state.get("partial_result",{}))
     try:
+        require_analysis(account(uid))
         result=_compute_analysis(row,d,progress)
         finished_at=_save_report_snapshot(job_id,row,result)
         with _analysis_jobs_lock:
@@ -602,7 +656,7 @@ def _run_analysis_job(job_id,fid,uid,row,d):
 
 @app.get("/api/analysis-jobs/{job_id}")
 def analysis_job(job_id: str,request: Request):
-    uid=current_user(request)
+    uid=current_user(request, "analysis.read")
     with _analysis_jobs_lock:
         job=_analysis_jobs.get(job_id)
         if not job or job.get("owner")!=uid: raise HTTPException(404,"分析任务不存在或无权访问")
@@ -634,7 +688,7 @@ def _save_report_snapshot(job_id, row, result):
 
 @app.get("/api/reports")
 def reports(request: Request):
-    uid=current_user(request)
+    uid=current_user(request, "report.read")
     with closing(storage.connect()) as db:
         rows=db.execute("""SELECT job_id,file_id,name,derived_version,finished_at
             FROM report_snapshots WHERE owner=? ORDER BY finished_at DESC""",(uid,))
@@ -642,7 +696,7 @@ def reports(request: Request):
 
 @app.get("/api/reports/{job_id}/pdf")
 def download_report(job_id: str, request: Request):
-    uid=current_user(request)
+    uid=current_user(request, "report.download")
     with closing(storage.connect()) as db:
         record=db.execute("""SELECT job_id,file_id,name,derived_version,finished_at,result
             FROM report_snapshots WHERE job_id=? AND owner=?""",(job_id,uid)).fetchone()

@@ -25,6 +25,20 @@
 .crumb{color:var(--muted);font-size:13px}
 
 .topright{display:flex;align-items:center;gap:14px}
+.permission-denied{display:none!important}
+.account-menu{position:relative}
+#accountToggle{display:flex;align-items:center;gap:10px;border:1px solid var(--line);font-weight:600}
+#topuser{max-width:min(145px,32vw);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.account-chevron{width:7px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-2px) rotate(45deg)}
+#accountToggle[aria-expanded=true]{background:var(--brand-soft);color:var(--brand)}
+#accountToggle[aria-expanded=true] .account-chevron{transform:translateY(2px) rotate(225deg)}
+#accountPanel{position:absolute;right:0;top:calc(100% + 9px);width:min(268px,90vw);padding:8px;background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow-hover);z-index:10;overflow-wrap:anywhere}
+#accountIdentity{display:block;padding:8px 10px 3px}
+#accountPlan{font-size:13px;color:var(--muted);padding:0 10px 12px;border-bottom:1px solid var(--line);margin-bottom:5px}
+#accountPanel a:not([hidden]),#accountPanel button{display:block;width:100%;text-align:left;padding:10px;border:none;border-radius:var(--radius-sm);text-decoration:none;color:var(--brand-ink);font-weight:550}
+#accountPanel a:hover,#accountPanel button:hover{background:var(--brand-soft);color:var(--brand)}
+#accountPanel [hidden],#accountPanel[hidden],#planHint[hidden]{display:none}
+@media(max-width:1180px){.topbar>.nav{overflow-x:auto;justify-content:flex-start!important}.topbar>.nav button{padding-inline:12px!important}.topright>.badge{display:none}}
 
 .topbar>.logo{flex:0 0 auto;padding:3px 0;color:var(--brand-ink)}
 

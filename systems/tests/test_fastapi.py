@@ -1,6 +1,14 @@
 from fastapi.testclient import TestClient
 import math
 
+def enable_analysis(client, fid, server):
+    assert client.post(f"/api/files/{fid}/analyze", json={"background": True}).status_code == 403
+    uid = client.get("/api/me").json()["id"]
+    with server.connect() as db:
+        db.execute("UPDATE users SET permission_id=(SELECT id FROM permission_groups WHERE builtin_key='researcher') WHERE id=?", (uid,))
+    assert client.get("/api/me").json()["effective_plan"] == "basic"
+    assert "analysis.run" in client.get("/api/me").json()["permissions"]
+
 def test_fastapi_routes_and_user_isolation(tmp_path, monkeypatch):
     from eeg_analysis import server, webapp
     monkeypatch.setattr(server,"DATA",tmp_path)
@@ -26,7 +34,8 @@ def test_fastapi_routes_and_user_isolation(tmp_path, monkeypatch):
     preview=client_a.get(f"/api/files/{fid}/signal?channel=C3&start=0&points=100")
     assert preview.status_code==200 and preview.json()["channel"]=="C3"
     assert client_b.get(f"/api/files/{fid}/signal?channel=C3").status_code==404
-    queued=client_a.post(f"/api/files/{fid}/analyze",json={"background":True,"channel":"C3"})
+    enable_analysis(client_a, fid, server)
+    queued=client_a.post(f"/api/files/{fid}/analyze",json={"background":True,"channel":"C3","layout":"standard_1020"})
     assert queued.status_code==202
     job_id=queued.json()["job_id"]
     job=client_a.get(f"/api/analysis-jobs/{job_id}")
@@ -96,18 +105,19 @@ def test_background_analysis_returns_complete_result(tmp_path, monkeypatch):
     monkeypatch.setattr(server,"SECRET",b"analysis-test-secret")
     client=TestClient(webapp.app)
     assert client.post("/api/register",json={"username":"analysis_user","password":"password123"}).status_code==200
-    rows=["C3,C4"]
-    rows.extend(f"{math.sin(2*math.pi*10*i/100)},{math.sin(2*math.pi*8*i/100)}" for i in range(1000))
+    rows=["C3,C4,F3,F4"]
+    rows.extend(",".join(str(math.sin(2*math.pi*f*i/100)) for f in (10,8,13,17)) for i in range(1000))
     upload=client.post("/api/files",data={"name":"analysis.csv","sampling_rate":"100","units":"uV"},
                        files=[("files",("analysis.csv",("\n".join(rows)+"\n").encode(),"text/csv"))])
     assert upload.status_code==201,upload.text
     fid=upload.json()["id"]
+    enable_analysis(client, fid, server)
     queued=client.post(f"/api/files/{fid}/analyze",json={"background":True,"channel":"C3",
-        "low_hz":0.5,"high_hz":40,"notch_hz":None})
+        "layout":"standard_1020","low_hz":0.5,"high_hz":40,"notch_hz":None})
     assert queued.status_code==202
     job=client.get(f"/api/analysis-jobs/{queued.json()['job_id']}")
     assert job.status_code==200
     assert job.json()["status"]=="complete"
     assert job.json()["progress"]==100
     assert job.json()["result"]["spectrum"]["channel"]=="C3"
-    assert len(job.json()["result"]["channel_bandpower"])==2
+    assert len(job.json()["result"]["channel_bandpower"])==4

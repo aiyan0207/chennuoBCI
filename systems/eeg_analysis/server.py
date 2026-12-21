@@ -1,16 +1,124 @@
-"""Local single-machine HTTP API and static web application."""
+"""Shared SQLite storage and session checks for the FastAPI service."""
 from __future__ import annotations
 import hashlib, hmac, json, os, secrets, sqlite3, time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
-from .core import EEGError, load_csv, quality_report, filter_recording, psd, bandpower, align_events
 
 ROOT=Path(__file__).resolve().parent.parent
 DATA=Path(os.environ.get("EEG_DATA_DIR",ROOT/"data")).resolve()
 DB=DATA/"eeg.sqlite3"
-SECRET=os.environ.get("EEG_SESSION_SECRET","local-development-secret-change-before-sharing").encode()
-MAX_UPLOAD=20*1024*1024
+SECRET=os.environ.get("EEG_SESSION_SECRET", "").encode() or secrets.token_bytes(32)
+
+PERMISSION_LABELS = {
+    "project.read": "项目总览", "project.create": "新建项目",
+    "recording.read": "脑电数据及详情", "recording.upload": "上传脑电文件",
+    "event.manage": "导入和关联事件", "quality.read": "质量评估",
+    "processing.read": "数据预处理与波形预览", "analysis.read": "分析结果及任务进度",
+    "analysis.run": "运行分析及 ICA 重算", "analysis.export": "导出 JSON 和 CSV",
+    "report.read": "报告列表", "report.download": "下载 PDF",
+}
+PERMISSION_DEPENDENCIES = {
+    "project.create": ["project.read"], "recording.upload": ["recording.read"],
+    "event.manage": ["recording.read"], "analysis.read": ["processing.read"],
+    "analysis.run": ["analysis.read"], "analysis.export": ["analysis.read"],
+    "report.download": ["report.read"],
+}
+
+def account_state(row):
+    if row["status"] != "active":
+        return row["status"]
+    now = time.time()
+    if row["starts_at"] is not None and row["starts_at"] > now:
+        return "pending"
+    if row["expires_at"] is not None and row["expires_at"] <= now:
+        return "expired"
+    return "active"
+
+
+def default_role_id(db):
+    return db.execute("SELECT id FROM permission_groups WHERE builtin_key='default'").fetchone()[0]
+
+
+def role_name(db, row):
+    role = db.execute("SELECT name FROM permission_groups WHERE id=?", (row["permission_id"],)).fetchone()
+    return role[0] if role else "未分配"
+
+
+def _migrate_roles(db):
+    db.execute("ALTER TABLE users ADD COLUMN starts_at REAL")
+    db.execute("ALTER TABLE users ADD COLUMN expires_at REAL")
+    db.execute("ALTER TABLE permission_groups ADD COLUMN builtin INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE permission_groups ADD COLUMN builtin_key TEXT")
+    db.execute("CREATE UNIQUE INDEX builtin_roles ON permission_groups(builtin_key)")
+
+    def add_role(name, grants, key=None):
+        candidate, suffix = name, 1
+        while db.execute("SELECT 1 FROM permission_groups WHERE name=?", (candidate,)).fetchone():
+            candidate = f"{name} ({suffix})"
+            suffix += 1
+        return db.execute("INSERT INTO permission_groups(name,grants,builtin,builtin_key) VALUES(?,?,?,?)",
+                          (candidate, json.dumps(grants), int(key is not None), key)).lastrowid
+
+    # Capture legacy access once. Never broaden a formerly capped custom group.
+    ordinary = [code for code in PERMISSION_LABELS if code not in {"analysis.run", "analysis.export"}]
+    default = add_role("普通用户", ordinary, "default")
+    researcher = add_role("科研人员", list(PERMISSION_LABELS), "researcher")
+    copies = {}
+    for row in db.execute("SELECT * FROM users WHERE status!='deleted'").fetchall():
+        rid = row["permission_id"]
+        full = effective_plan(row) == "pro"
+        if rid is None:
+            rid = researcher if full else default
+        elif not full:
+            if rid not in copies:
+                group = db.execute("SELECT grants FROM permission_groups WHERE id=?", (rid,)).fetchone()
+                grants = json.loads(group[0]) if group else []
+                kept = [key for key in grants if key in ordinary]
+                copies[rid] = rid if group and kept == grants else add_role(f"迁移角色 #{rid}", kept)
+            rid = copies[rid]
+        db.execute("UPDATE users SET permission_id=? WHERE id=?", (rid, row["id"]))
+
+
+def validate_grants(grants):
+    codes = set(grants)
+    if len(codes) != len(grants) or codes.difference(PERMISSION_LABELS):
+        raise ValueError("存在重复或无效的权限")
+    for code in codes:
+        for parent in PERMISSION_DEPENDENCIES.get(code, []):
+            if parent not in codes:
+                raise ValueError(f"请同时选择「{PERMISSION_LABELS[parent]}」")
+
+
+def user_permissions(db, row, *, plan_id=None):
+    if account_state(row) != "active":
+        return []
+    group = db.execute("""SELECT g.grants, p.grants FROM permission_groups g
+                          JOIN software_plans p ON p.id=? WHERE g.id=?""",
+                       (plan_id or effective_plan(row), row["permission_id"])).fetchone()
+    if not group:
+        return []
+    grants = set(json.loads(group[0])).intersection(json.loads(group[1]))
+    return [code for code in PERMISSION_LABELS if code in grants]
+
+
+def effective_plan(row):
+    expires = row["plan_expires_at"]
+    return row["plan"] if expires is None or expires > time.time() else "basic"
+
+
+def _migrate_software_plans(db):
+    from .purchases import migrate_package_plans
+
+    db.execute("""CREATE TABLE software_plans (
+        id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL UNIQUE, grants TEXT NOT NULL,
+        builtin INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0
+    )""")
+    # Keep v4 effective permissions unchanged until an administrator limits a plan.
+    db.executemany("INSERT INTO software_plans(id,name,grants,builtin) VALUES(?,?,?,1)",
+                   [(key, name, json.dumps(list(PERMISSION_LABELS)))
+                    for key, name in (("basic", "基础版"), ("pro", "专业版"))])
+    migrate_package_plans(db)
+    db.execute("CREATE INDEX users_plan ON users(plan)")
+
 
 def connect():
     DATA.mkdir(parents=True,exist_ok=True)
@@ -26,154 +134,84 @@ def connect():
     );
     CREATE INDEX IF NOT EXISTS report_owner_time ON report_snapshots(owner, finished_at DESC);
     """)
-    return c
+    from .admin import ensure_audit_table
+    from .purchases import ensure_tables
+    try:
+        if c.execute("PRAGMA user_version").fetchone()[0] < 1:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] < 1:
+                for column in (
+                    "role TEXT NOT NULL DEFAULT 'user'", "plan TEXT NOT NULL DEFAULT 'basic'",
+                    "plan_expires_at REAL", "status TEXT NOT NULL DEFAULT 'active'",
+                    "session_version INTEGER NOT NULL DEFAULT 0", "revision INTEGER NOT NULL DEFAULT 0",
+                    "created_at REAL", "last_login_at REAL",
+                ):
+                    c.execute("ALTER TABLE users ADD COLUMN " + column)
+                # Preserve existing users' access when introducing plans.
+                c.execute("UPDATE users SET plan='pro'")
+                ensure_audit_table(c)
+                c.execute("PRAGMA user_version=1")
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] < 2:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] < 2:
+                c.execute("""CREATE TABLE permission_groups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL,
+                    grants TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0)""")
+                c.execute("ALTER TABLE users ADD COLUMN permission_id INTEGER REFERENCES permission_groups(id)")
+                c.execute("CREATE INDEX users_permission ON users(permission_id)")
+                c.execute("PRAGMA user_version=2")
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] < 3:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] < 3:
+                ensure_tables(c)
+                c.execute("PRAGMA user_version=3")
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] < 4:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] < 4:
+                _migrate_roles(c)
+                c.execute("PRAGMA user_version=4")
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] < 5:
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] < 5:
+                _migrate_software_plans(c)
+                c.execute("PRAGMA user_version=5")
+            c.commit()
+        # A v5 database can be missing the package table despite the version marker.
+        if c.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
+                        AND name IN ('packages','purchase_orders')""").fetchone()[0] != 2:
+            c.execute("BEGIN IMMEDIATE")
+            ensure_tables(c)
+            c.commit()
+        c.execute("PRAGMA foreign_keys=ON")
+        return c
+    except Exception:
+        c.close()
+        raise
 
-def token(uid):
-    body=f"{uid}:{int(time.time())+86400}"
+def token(uid, version):
+    body=f"{uid}:{int(time.time())+86400}:{version}"
     sig=hmac.new(SECRET,body.encode(),hashlib.sha256).hexdigest()
     return body+":"+sig
 
 def verify(tok):
     try:
-        uid,exp,sig=tok.split(":")
-        body=f"{uid}:{exp}"
+        uid,exp,version,sig=tok.split(":")
+        body=f"{uid}:{exp}:{version}"
         if int(exp)<time.time() or not hmac.compare_digest(sig,hmac.new(SECRET,body.encode(),hashlib.sha256).hexdigest()): return None
-        return int(uid)
+        return int(uid), int(version)
     except Exception: return None
 
-class Handler(BaseHTTPRequestHandler):
-    server_version="EEGResearch/0.1"
-    def log_message(self,*args): pass
-    def send_json(self,code,obj,headers=None):
-        b=json.dumps(obj,ensure_ascii=False).encode()
-        self.send_response(code); self.send_header("Content-Type","application/json; charset=utf-8")
-        self.send_header("Content-Length",str(len(b))); self.send_header("Cache-Control","no-store")
-        for k,v in (headers or {}).items(): self.send_header(k,v)
-        self.end_headers(); self.wfile.write(b)
-    def body(self):
-        n=int(self.headers.get("Content-Length","0"))
-        if n>MAX_UPLOAD+1024*1024: raise EEGError("请求体超过 20 MB 上限")
-        return json.loads(self.rfile.read(n) or b"{}")
-    def user(self):
-        cookies=self.headers.get("Cookie","")
-        tok=next((v.strip() for v in cookies.split(";") if v.strip().startswith("eeg_session=")),"").partition("=")[2]
-        return verify(tok)
-    def do_GET(self):
-        path=urlparse(self.path).path
-        if path=="/" or path=="/index.html":
-            f=ROOT/"frontend"/"index.html"; b=f.read_bytes()
-            self.send_response(200); self.send_header("Content-Type","text/html; charset=utf-8"); self.send_header("Content-Length",str(len(b))); self.end_headers(); self.wfile.write(b); return
-        uid=self.user()
-        if path=="/api/me":
-            if not uid: return self.send_json(401,{"error":"请先登录"})
-            c=connect(); u=c.execute("select username from users where id=?",(uid,)).fetchone(); c.close()
-            return self.send_json(200,{"username":u["username"]} if u else {})
-        if not uid: return self.send_json(401,{"error":"请先登录"})
-        c=connect()
-        if path=="/api/folders":
-            rows=c.execute("select id,name,created from folders where owner=? order by id desc",(uid,)).fetchall(); c.close()
-            return self.send_json(200,[dict(r) for r in rows])
-        if path=="/api/files":
-            rows=c.execute("select f.id,f.folder,f.name,f.rate,f.units,f.checksum,f.metadata,f.created,exists(select 1 from events e where e.file_id=f.id and e.owner=f.owner) as has_persisted_event_link from files f where f.owner=? order by f.id desc",(uid,)).fetchall(); c.close()
-            result=[]
-            for row in rows:
-                item=dict(row); metadata=json.loads(item["metadata"])
-                has_embedded_events=int(metadata.get("embedded_event_count") or 0)>0
-                has_persisted_event_link=bool(item.pop("has_persisted_event_link"))
-                result.append({**item,"metadata":metadata,"has_embedded_events":has_embedded_events,
-                               "has_persisted_event_link":has_persisted_event_link,
-                               "has_linked_events":has_persisted_event_link or has_embedded_events,
-                               "has_validated_event_marks":has_persisted_event_link,"validated":True})
-            return self.send_json(200,result)
-        if path.startswith("/api/files/"):
-            fid=path.split("/")[-1]
-            row=c.execute("select * from files where id=? and owner=?",(fid,uid)).fetchone()
-            if not row: c.close(); return self.send_json(404,{"error":"文件不存在或无权访问"})
-            try:
-                rec=load_csv(row["path"],sampling_rate=row["rate"],units=row["units"])
-                result={"id":row["id"],"name":row["name"],"metadata":json.loads(row["metadata"]),
-                        "quality":quality_report(rec)}
-            except Exception as e: c.close(); return self.send_json(422,{"error":str(e)})
-            c.close(); return self.send_json(200,result)
-        c.close(); self.send_json(404,{"error":"接口不存在"})
-    def do_POST(self):
-        path=urlparse(self.path).path
-        try: data=self.body()
-        except Exception as e: return self.send_json(400,{"error":str(e)})
-        if path in ("/api/register","/api/login"):
-            username=str(data.get("username","")).strip(); password=str(data.get("password",""))
-            if len(username)<3 or len(password)<8: return self.send_json(400,{"error":"用户名至少 3 个字符，密码至少 8 位"})
-            c=connect()
-            if path.endswith("register"):
-                salt=secrets.token_hex(16); ph=hashlib.pbkdf2_hmac("sha256",password.encode(),salt.encode(),180000).hex()
-                try: c.execute("insert into users(username,salt,password_hash) values(?,?,?)",(username,salt,ph)); c.commit()
-                except sqlite3.IntegrityError: c.close(); return self.send_json(409,{"error":"用户名已存在"})
-                uid=c.execute("select id from users where username=?",(username,)).fetchone()["id"]
-            else:
-                row=c.execute("select * from users where username=?",(username,)).fetchone()
-                c.close()
-                if not row: return self.send_json(401,{"error":"用户名或密码错误"})
-                ph=hashlib.pbkdf2_hmac("sha256",password.encode(),row["salt"].encode(),180000).hex()
-                if not hmac.compare_digest(ph,row["password_hash"]): return self.send_json(401,{"error":"用户名或密码错误"})
-                uid=row["id"]; c=connect()
-            c.close()
-            return self.send_json(200,{"username":username},{"Set-Cookie":f"eeg_session={token(uid)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=86400"})
-        uid=self.user()
-        if not uid: return self.send_json(401,{"error":"请先登录"})
-        c=connect()
-        if path=="/api/logout":
-            c.close(); return self.send_json(200,{"ok":True},{"Set-Cookie":"eeg_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"})
-        if path=="/api/folders":
-            name=str(data.get("name","")).strip()
-            if not name or len(name)>80: c.close(); return self.send_json(400,{"error":"文件夹名称不能为空且不超过 80 字"})
-            cur=c.execute("insert into folders(owner,name,created) values(?,?,?)",(uid,name,time.time())); c.commit(); row=c.execute("select id,name,created from folders where id=?",(cur.lastrowid,)).fetchone(); c.close()
-            return self.send_json(201,dict(row))
-        if path=="/api/files":
-            name=str(data.get("name","recording.csv")); content=data.get("content","")
-            try: rate=float(data["sampling_rate"]); units=str(data["units"])
-            except Exception: c.close(); return self.send_json(400,{"error":"必须提供采样率和单位"})
-            if not isinstance(content,str) or len(content.encode())>MAX_UPLOAD: c.close(); return self.send_json(413,{"error":"CSV 上传上限为 20 MB"})
-            folder=data.get("folder_id")
-            if folder and not c.execute("select 1 from folders where id=? and owner=?",(folder,uid)).fetchone(): c.close(); return self.send_json(404,{"error":"文件夹不存在或无权访问"})
-            fid=secrets.token_hex(12); dest=DATA/f"{fid}.csv"
-            dest.write_text(content,encoding="utf-8")
-            try:
-                rec=load_csv(dest,sampling_rate=rate,units=units)
-                meta=json.dumps(rec.metadata(),ensure_ascii=False)
-                cur=c.execute("insert into files(owner,folder,name,path,rate,units,checksum,metadata,created) values(?,?,?,?,?,?,?,?,?)",
-                              (uid,folder,name,str(dest),rate,units,rec.checksum,meta,time.time())); c.commit()
-            except Exception as e:
-                dest.unlink(missing_ok=True); c.close(); return self.send_json(422,{"error":str(e)})
-            c.close(); return self.send_json(201,{"id":cur.lastrowid,"metadata":rec.metadata(),"quality":quality_report(rec)})
-        if path.startswith("/api/files/") and path.endswith("/events"):
-            try: fid=int(path.split("/")[-2])
-            except ValueError: c.close(); return self.send_json(400,{"error":"文件 ID 无效"})
-            row=c.execute("select * from files where id=? and owner=?",(fid,uid)).fetchone()
-            if not row: c.close(); return self.send_json(404,{"error":"文件不存在或无权访问"})
-            try:
-                rec=load_csv(row["path"],sampling_rate=row["rate"],units=row["units"])
-                aligned=align_events(rec,data.get("events",[]),offset_seconds=float(data.get("offset_seconds",0)),confirmed=bool(data.get("confirmed",False)))
-            except Exception as e: c.close(); return self.send_json(422,{"error":str(e)})
-            c.execute("insert into events(file_id,owner,payload,created) values(?,?,?,?)",(fid,uid,json.dumps(aligned,ensure_ascii=False),time.time())); c.commit(); c.close()
-            return self.send_json(201,{"events":aligned,"offset_seconds":data.get("offset_seconds",0),"alignment":"user-confirmed"})
-        if path.startswith("/api/files/") and path.endswith("/analyze"):
-            try: fid=int(path.split("/")[-2])
-            except ValueError: c.close(); return self.send_json(400,{"error":"文件 ID 无效"})
-            row=c.execute("select * from files where id=? and owner=?",(fid,uid)).fetchone()
-            if not row: c.close(); return self.send_json(404,{"error":"文件不存在或无权访问"})
-            try:
-                rec=load_csv(row["path"],sampling_rate=row["rate"],units=row["units"])
-                out=filter_recording(rec,low_hz=data.get("low_hz",.5),high_hz=data.get("high_hz",45),notch_hz=data.get("notch_hz"))
-                channel=data.get("channel") or out.channels[0]; spec=psd(out,channel=channel)
-                result={"source_metadata":rec.metadata(),"derived_version":out.version,"provenance":out.provenance,
-                        "spectrum":spec,"bandpower":bandpower(spec),"quality":quality_report(rec)}
-            except Exception as e: c.close(); return self.send_json(422,{"error":str(e)})
-            c.close(); return self.send_json(200,result)
-        c.close(); self.send_json(404,{"error":"接口不存在"})
 
 def main():
-    address=os.environ.get("EEG_HOST","127.0.0.1"); port=int(os.environ.get("EEG_PORT","8000"))
-    connect().close()
-    print(f"EEG Research MVP: http://{address}:{port}")
-    ThreadingHTTPServer((address,port),Handler).serve_forever()
-if __name__=="__main__": main()
+    # Keep the legacy command on the same authorization path as the web app.
+    import uvicorn
+    uvicorn.run(f"{__package__}.webapp:app", host=os.environ.get("EEG_HOST", "127.0.0.1"),
+                port=int(os.environ.get("EEG_PORT", "8000")))
+
+
+if __name__ == "__main__":
+    main()
