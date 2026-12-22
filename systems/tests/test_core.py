@@ -73,3 +73,45 @@ def test_event_related_preprocessing_baseline_rejection_and_raw_immutability():
     assert ica["components"] == erp["ica"]["component_count"] > 0
     assert ica["excluded_components"] == []
     assert np.array_equal(rec.data,original) and not np.array_equal(processed.data,original)
+
+
+@pytest.mark.parametrize("compute_erp", [False, True])
+def test_optional_ica_skips_fit_and_preserves_filtered_signal(compute_erp):
+    rec = recording()
+    original = rec.data.copy()
+    stages = []
+    processed, result = preprocess_event_related(
+        rec, [{"label": "test", "onset_seconds": 1.0}], layout="none",
+        detect_flat_channels=False, reference="recorded", use_ica=False,
+        compute_erp=compute_erp, progress=lambda _, stage, msg: stages.append(stage))
+    assert np.array_equal(rec.data, original)
+    expected = filter_recording(rec, low_hz=.5, high_hz=45)
+    np.testing.assert_allclose(processed.data, expected.data)
+    assert processed.version == expected.version
+    assert "ica" not in result and "ica" not in result["preprocessing"]
+    assert "ica" not in stages
+    assert result["preprocessing"]["use_ica"] is False
+    assert result["preprocessing"]["compute_erp"] is compute_erp
+    if compute_erp:
+        assert result["groups"]["test"]["accepted_epochs"] == 1
+        assert "erp" in stages
+    else:
+        assert result["status"] == "skipped"
+        assert "groups" not in result and "time_seconds" not in result
+        assert "epoching" not in stages and "erp" not in stages
+
+
+def test_optional_erp_skips_averaging_but_keeps_ica():
+    rec = Recording(np.random.default_rng(10).normal(size=(4,1200)),
+                    200, ["C3","C4","F3","F4"], ["uV"]*4, simulated=True)
+    processed, result = preprocess_event_related(
+        rec, [{"label":"test","onset_seconds":1.0}], layout="none",
+        compute_erp=False, baseline_tmin=None, baseline_tmax=None, reject_peak_to_peak=None)
+    assert processed.version.endswith("+ica")
+    assert result["ica"]["component_count"] > 0
+    assert result["status"] == "skipped" and "groups" not in result
+
+
+def test_optional_ica_rejects_exclusions_when_disabled():
+    with pytest.raises(EEGError, match="未启用 ICA"):
+        preprocess_event_related(recording(), [], use_ica=False, ica_exclude=[0])

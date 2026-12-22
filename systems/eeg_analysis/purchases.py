@@ -58,27 +58,18 @@ def migrate_package_plans(db):
     db.execute("DROP TABLE packages_v4")
 
 
-def group_in_use(db, gid):
-    return bool(db.execute("""SELECT 1 FROM packages WHERE permission_id=? AND active=1
-        UNION ALL SELECT 1 FROM purchase_orders
-        WHERE permission_id=? AND refunded_at IS NULL AND expires_at>? LIMIT 1""",
-        (gid, gid, time.time())).fetchone())
-
-
 def apply_purchase(db, row):
     if row["role"] != "user":
         return row
     now = time.time()
-    active = db.execute("""SELECT o.order_no,o.package_name,o.plan,o.permission_id,g.name AS role_name,
+    active = db.execute("""SELECT o.order_no,o.package_name,o.plan,
         o.starts_at,o.expires_at FROM purchase_orders o
-        LEFT JOIN permission_groups g ON g.id=o.permission_id
         WHERE o.user_id=? AND o.refunded_at IS NULL AND o.starts_at<=? AND o.expires_at>?
         ORDER BY o.starts_at DESC LIMIT 1""", (row["id"], now, now)).fetchone()
     if not active:
         return row
     return {**row, "plan": active["plan"], "plan_expires_at": active["expires_at"],
-            "permission_id": active["permission_id"],
-            "purchase": {k: active[k] for k in ("order_no", "package_name", "role_name", "starts_at", "expires_at")}}
+            "purchase": {k: active[k] for k in ("order_no", "package_name", "starts_at", "expires_at")}}
 
 
 Identifier = Annotated[int, Field(gt=0, le=2**63-1)]
@@ -93,7 +84,7 @@ class Operation(BaseModel):
 class NewPackage(Operation):
     name: str = Field(min_length=1, max_length=64)
     plan: str = Field(min_length=1, max_length=64)
-    permission_id: Identifier
+    price: float = Field(default=0, ge=0, le=999999999, allow_inf_nan=False)
     days: int = Field(ge=1, le=3650)
 
 
@@ -109,9 +100,9 @@ class PaidOrder(Operation):
     paid_at: float = Field(gt=0, allow_inf_nan=False)
 
 
-PACKAGE_SELECT = """SELECT p.*,g.name AS role_name FROM packages p
-                   LEFT JOIN permission_groups g ON g.id=p.permission_id"""
-ORDER_SELECT = """SELECT o.*,u.username FROM purchase_orders o JOIN users u ON u.id=o.user_id"""
+PACKAGE_SELECT = """SELECT p.*,v.active AS plan_active,p.price_cents/100.0 AS price FROM packages p
+                    JOIN software_plans v ON v.id=p.plan"""
+ORDER_SELECT = """SELECT o.*,o.price_cents/100.0 AS price,u.username FROM purchase_orders o JOIN users u ON u.id=o.user_id"""
 
 
 def _package(row):
@@ -155,10 +146,10 @@ def _confirm(db, request, body):
         raise HTTPException(422, "付款时间不能晚于当前时间")
     user = db.execute("SELECT role,status,starts_at,expires_at FROM users WHERE id=?", (body.user_id,)).fetchone()
     if not user or user["role"] != "user" or storage.account_state(user) != "active":
-        raise HTTPException(409, "只能为已启用的普通用户开通套餐")
+        raise HTTPException(409, "只能为已启用的客户开通套餐")
     package = _package(db.execute(PACKAGE_SELECT+" WHERE p.id=?", (body.package_id,)).fetchone())
-    if not package["active"] or not package["role_name"]:
-        raise HTTPException(409, "套餐已下架或关联权限组不存在")
+    if not package["active"] or not package["plan_active"]:
+        raise HTTPException(409, "套餐已下架或版本已停用")
     latest, tail = db.execute("""SELECT max(paid_at),max(CASE WHEN refunded_at IS NULL THEN expires_at END)
         FROM purchase_orders WHERE user_id=?""", (body.user_id,)).fetchone()
     if latest is not None and body.paid_at < latest:
@@ -168,9 +159,9 @@ def _confirm(db, request, body):
     if end >= 253402300800:
         raise HTTPException(422, "累计有效期超出支持范围")
     oid = db.execute("""INSERT INTO purchase_orders
-        (order_no,user_id,package_id,package_name,plan,permission_id,role_name,paid_at,starts_at,expires_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?)""", (body.order_no, body.user_id, body.package_id, package["name"],
-        package["plan"], package["permission_id"], package["role_name"], body.paid_at, start, end)).lastrowid
+        (order_no,user_id,package_id,package_name,plan,price_cents,paid_at,starts_at,expires_at)
+        VALUES (?,?,?,?,?,?,?,?,?)""", (body.order_no, body.user_id, body.package_id, package["name"],
+        package["plan"], package["price_cents"], body.paid_at, start, end)).lastrowid
     after = _order(db.execute(ORDER_SELECT+" WHERE o.id=?", (oid,)).fetchone(), now)
     _audit_change(db, request, "create-order", body.reason, {}, after)
     return {**after, "duplicate": False}
@@ -186,13 +177,14 @@ def register_routes(router):
     def create_package(request: Request, body: NewPackage):
         with closing(storage.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM software_plans WHERE id=?", (body.plan,)).fetchone():
+            if not db.execute("SELECT 1 FROM software_plans WHERE active=1 AND id=?", (body.plan,)).fetchone():
                 raise HTTPException(422, "软件版本等级不存在，请刷新后重新选择")
-            if not db.execute("SELECT 1 FROM permission_groups WHERE id=?", (body.permission_id,)).fetchone():
-                raise HTTPException(409, "权限组不存在，请刷新后重新选择")
+            cents = round(body.price * 100)
+            if cents / 100 != body.price:
+                raise HTTPException(422, "价格最多保留两位小数")
             try:
-                pid = db.execute("INSERT INTO packages(name,plan,permission_id,days) VALUES (?,?,?,?)",
-                                 (body.name, body.plan, body.permission_id, body.days)).lastrowid
+                pid = db.execute("INSERT INTO packages(name,plan,price_cents,days) VALUES (?,?,?,?)",
+                                 (body.name, body.plan, cents, body.days)).lastrowid
             except sqlite3.IntegrityError as exc:
                 raise HTTPException(409, "套餐名称已存在") from exc
             after = _package(db.execute(PACKAGE_SELECT+" WHERE p.id=?", (pid,)).fetchone())
@@ -206,8 +198,8 @@ def register_routes(router):
             before = _package(db.execute(PACKAGE_SELECT+" WHERE p.id=?", (id,)).fetchone())
             if before["revision"] != body.revision or before["active"] == body.active:
                 raise HTTPException(409, "套餐状态已变更，请刷新后重试")
-            if body.active and not before["role_name"]:
-                raise HTTPException(409, "关联权限组已删除，请创建新套餐")
+            if body.active and not before["plan_active"]:
+                raise HTTPException(409, "关联版本已停用，请创建新套餐")
             db.execute("UPDATE packages SET active=?, revision=revision+1 WHERE id=?", (body.active, id))
             after = _package(db.execute(PACKAGE_SELECT+" WHERE p.id=?", (id,)).fetchone())
             _audit_change(db, request, "set-package-active", body.reason, before, after)

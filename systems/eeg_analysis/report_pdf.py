@@ -35,8 +35,8 @@ def render_pdf(row, result):
 def _write(pdf, row, result):
     font = _font()
     meta, pre, erp = (result[k] for k in ("source_metadata", "preprocessing", "event_related"))
-    spec, quality = result["spectrum"], result["quality"]
-    channel = spec["channel"]
+    spec, quality = result.get("spectrum"), result.get("quality")
+    channel = spec["channel"] if spec else result.get("selected_channel", meta["channels"][0])
     unit = meta["units"][meta["channels"].index(channel)]
     page = 0
 
@@ -75,7 +75,7 @@ def _write(pdf, row, result):
 
     fig = None
     filt = next(step["parameters"] for step in result["provenance"] if step.get("step") == "filter")
-    ica = pre["ica"]
+    ica = pre.get("ica")
     refs = {"average": "平均参考", "recorded": "保留采集参考", "linked_mastoids": "双乳突参考"}
     names = lambda values: "、".join(values) or "无"
     hz = lambda key: f"{filt[key]} Hz" if filt[key] is not None else "关闭"
@@ -90,25 +90,30 @@ def _write(pdf, row, result):
         ("高通 / 低通 / 陷波", " / ".join(map(hz, ("low_hz", "high_hz", "notch_hz")))),
         ("滤波阶数 / 相位", f"{filt['order']} / {filt['phase']}"),
         ("重参考", refs.get(pre["reference"], pre["reference"]) + " " + "、".join(pre["reference_channels"])),
-        ("独立成分分析", f"{ica['method']} · {ica['components']} 个成分 · 拟合高通 {ica['fit_highpass_hz']} Hz"),
-        ("排除成分", names([f"IC {i+1}" for i in ica["excluded_components"]])),
+        *([("独立成分分析", f"{ica['method']} · {ica['components']} 个成分 · 拟合高通 {ica['fit_highpass_hz']} Hz"),
+        ("排除成分", names([f"IC {i+1}" for i in ica["excluded_components"]]))] if ica else []),
         ("源文件 SHA-256", meta.get("checksum_sha256") or "未提供"),
     ])
     labels = dict(completeness="数据完整性", flat_channels="平直通道", extreme_amplitude="极端幅值",
                   amplitude_outliers="幅值离群", line_noise="工频干扰", high_frequency_noise="高频噪声")
-    rows = [("初筛评分", f"{quality['score']} / 100，已评估权重 {quality['coverage_percent']}%"),
-            ("规则版本", quality["config_version"])]
-    for item in quality["items"]:
-        score = item["score"]
-        value = f"{score:.2f} 分" if score is not None else "无法评估 · " + item["reason"]
-        rows.append((labels.get(item["id"], item["id"]), value))
-    rows.extend([("评分说明", quality["interpretation"]), ("事件偏移", erp.get("offset_seconds", "未记录")),
-                 ("分段 / 基线（秒）", f"{erp['epoch_seconds']} / {erp['baseline_seconds']}"),
-                 ("峰峰值拒绝阈值", f"{erp['rejection_peak_to_peak']} {erp['rejection_unit']}"),
-                 ("事件分段", erp.get("message") or "未提供")])
-    for name, group in erp["groups"].items():
-        rows.append(("事件条件", f"{name} · 保留 {group['accepted_epochs']}，拒绝 {group['rejected_epochs']}"))
-    details("原始数据质量与事件分段", rows)
+    rows = []
+    if quality:
+        rows = [("初筛评分", f"{quality['score']} / 100，已评估权重 {quality['coverage_percent']}%"),
+                ("规则版本", quality["config_version"])]
+        for item in quality["items"]:
+            score = item["score"]
+            value = f"{score:.2f} 分" if score is not None else "无法评估 · " + item["reason"]
+            rows.append((labels.get(item["id"], item["id"]), value))
+        rows.append(("评分说明", quality["interpretation"]))
+    if "groups" in erp:
+        rows.extend([("事件偏移", erp.get("offset_seconds", "未记录")),
+                     ("分段 / 基线（秒）", f"{erp['epoch_seconds']} / {erp['baseline_seconds']}"),
+                     ("峰峰值拒绝阈值", f"{erp['rejection_peak_to_peak']} {erp['rejection_unit']}"),
+                     ("事件分段", erp.get("message") or "未提供")])
+        for name, group in erp["groups"].items():
+            rows.append(("事件条件", f"{name} · 保留 {group['accepted_epochs']}，拒绝 {group['rejected_epochs']}"))
+    if rows:
+        details("原始数据质量与事件分段", rows)
 
     def plot(y, x, values, xlabel, ylabel):
         ax = fig.add_axes([.17, y, .72, .235])
@@ -121,29 +126,33 @@ def _write(pdf, row, result):
         ax.margins(x=0)
         return ax
 
-    start("预处理后信号分析")
-    label(.075, .83, f"功率谱密度  /  {channel[:20]}    Welch · {spec['window_seconds']} 秒窗 · 重叠 {spec['overlap']:.0%}")
-    freq = np.asarray(spec["frequencies_hz"])
-    keep = freq <= 40
-    plot(.535, freq[keep], np.asarray(spec["psd"])[keep], "频率 (Hz)", spec["unit"])
-    count = 0
-    for name, group in erp["groups"].items():
+    panels = 0
+    if spec:
+        start("预处理后信号分析")
+        label(.075, .83, f"功率谱密度  /  {channel[:20]}    Welch · {spec['window_seconds']} 秒窗 · 重叠 {spec['overlap']:.0%}")
+        freq = np.asarray(spec["frequencies_hz"])
+        keep = freq <= 40
+        plot(.535, freq[keep], np.asarray(spec["psd"])[keep], "频率 (Hz)", spec["unit"])
+        panels += 1
+    for name, group in erp.get("groups", {}).items():
         if not group["accepted_epochs"]:
             continue
-        if count % 2 == 1:
-            save()
+        if panels % 2 == 0:
+            if panels:
+                save()
             start("事件相关电位（ERP）")
-        top = .83 if count % 2 else .43
+        top = .43 if panels % 2 else .83
         label(.075, top, f"ERP  /  {channel[:20]} · {name[:18]} · {group['accepted_epochs']} 个试次")
         ax = plot(top-.295, np.asarray(erp["time_seconds"])*1000, group["channels"][channel],
                   "相对事件时间 (ms)", unit)
         ax.axvline(0, color=_gray, lw=.7, ls="--")
-        count += 1
-    if not count:
-        label(.075, .42, "ERP  /  无有效试次，未绘制平均波形。", 11, _gray)
-    save()
+        panels += 1
+    if panels:
+        save()
 
-    items = result["channel_bandpower"]
+    items = [item for item in result.get("channel_bandpower", []) if "bands" in item]
+    if not items:
+        return
     bands = list(items[0]["bands"])
     for offset in range(0, len(items), 25):
         start("各通道频带功率")

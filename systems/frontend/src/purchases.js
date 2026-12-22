@@ -5,6 +5,7 @@ const escape = value => String(value).replaceAll('&', '&amp;').replaceAll('<', '
 const date = seconds => new Date(seconds * 1000).toLocaleString('zh-CN', { hour12: false })
 const status = { active: '生效中', scheduled: '待生效', expired: '已到期', refunded: '已退款' }
 const orderPeriod = order => date(order.starts_at) + ' 至 ' + date(order.expires_at)
+const money = value => value == null ? '未记录' : '¥' + Number(value).toFixed(2)
 const admin = (path, options) => api('/api/admin/' + path, options)
 
 function setupUserSearch (form) {
@@ -44,7 +45,7 @@ export function renderPurchases (tab, host) {
     <div class="admin-inline"><button data-refresh>刷新</button><button class="primary" data-add>${createTitle}</button></div></div>
     <p class="admin-note">${orders
       ? '仅录入已核实付款的订单。首单从付款时间起算，续费和更换套餐排在已有授权之后。时间按本地时区显示。'
-      : '套餐绑定业务角色和软件版本等级。购买期间只开放两者共同允许的功能。修改角色或版本功能会影响已购买用户。'}</p>
+      : '套餐绑定软件版本等级和有效天数。修改版本功能会影响已购买用户。'}</p>
     ${orders ? '<form class="admin-filters"><input name="q" maxlength="128" aria-label="搜索购买记录" placeholder="搜索订单号或用户名"><button class="primary">查询</button><button type="reset">重置</button></form>' : ''}
     <div class="admin-flash" role="status"></div><div data-list aria-live="polite"></div>
     <dialog aria-labelledby="purchase-title"></dialog>`
@@ -76,19 +77,19 @@ export function renderPurchases (tab, host) {
       page = next
       if (!data.items.length && page > 1) return load(1)
       if (!data.items.length) {
-        list.innerHTML = '<div class="admin-empty">' + (orders ? '暂无匹配的购买记录' : '暂无套餐，请先创建角色并新增套餐。') + '</div>'
+        list.innerHTML = '<div class="admin-empty">' + (orders ? '暂无匹配的购买记录' : '暂无套餐，请新增套餐。') + '</div>'
         return
       }
-      const headers = orders ? ['订单号 / 用户', '套餐 / 角色', '授权起止时间', '状态', '操作'] : ['套餐名称', '业务角色', '软件版本等级', '时长', '状态', '操作']
+      const headers = orders ? ['订单号 / 用户', '套餐 / 版本', '授权起止时间', '状态', '操作'] : ['套餐名称', '价格（元）', '软件版本等级', '时长', '状态', '操作']
       const rows = data.items.map((item, i) => orders
         ? `<tr><td class="admin-wrap"><b>${escape(item.order_no)}</b><div class="sub">${escape(item.username)} · #${item.user_id}</div></td>
-          <td class="admin-wrap">${escape(item.package_name)}<div class="sub">${escape(item.role_name)} · ${escape(plan(item.plan))}</div></td>
+          <td class="admin-wrap">${escape(item.package_name)}<div class="sub">${escape(plan(item.plan))} · ${money(item.price)}</div></td>
           <td>${date(item.starts_at)}<div class="sub">至 ${date(item.expires_at)}</div></td>
           <td><span class="purchase-status" data-active="${item.status === 'active'}">${status[item.status]}</span></td>
           <td>${item.status === 'refunded' ? '—' : `<button class="admin-danger" data-index="${i}">登记退款</button>`}</td></tr>`
-        : `<tr><td class="admin-wrap"><b>${escape(item.name)}</b></td><td class="admin-wrap">${escape(item.role_name || '角色已删除')}</td>
+        : `<tr><td class="admin-wrap"><b>${escape(item.name)}</b></td><td class="admin-wrap">${money(item.price)}</td>
           <td>${escape(plan(item.plan))}</td><td>${item.days} 天</td><td><span class="purchase-status" data-active="${!!item.active}">${item.active ? '已上架' : '已下架'}</span></td>
-          <td><button data-index="${i}" ${!item.active && !item.role_name ? 'disabled' : ''}>${item.active ? '下架' : '上架'}</button></td></tr>`)
+          <td><button data-index="${i}" ${!item.active && !plans.some(p => p.id === item.plan && p.active) ? 'disabled' : ''}>${item.active ? '下架' : '上架'}</button></td></tr>`)
       list.innerHTML = `<div class="tablewrap"><table><thead><tr>${headers.map(h => '<th>' + h + '</th>').join('')}</tr></thead>
         <tbody>${rows.join('')}</tbody></table></div>` + (orders ? `<div class="admin-page">共 ${data.total} 条
         <button data-prev ${page === 1 ? 'disabled' : ''}>上一页</button>${page} / ${Math.ceil(data.total / 15)}
@@ -111,17 +112,17 @@ export function renderPurchases (tab, host) {
     dialog.showModal()
     const fields = dialog.querySelector('[data-fields]')
     try {
-      const [data, choices] = item ? [] : await Promise.all([admin(orders ? 'packages' : 'roles'), admin('plans')])
+      const [data, choices] = item ? [] : await Promise.all([admin(orders ? 'packages' : 'permissions'), admin('plans')])
       if (!fields.isConnected || !dialog.open) return
-      const options = data?.items.filter(o => !orders || o.active)
+      const options = orders ? data?.items.filter(o => o.active) : choices?.filter(p => p.active)
       if (!item && !options.length) {
-        fields.innerHTML = orders ? '<p>暂无可用套餐，请先在套餐管理中上架套餐。</p>' : '<p>请先在角色管理中新增角色。</p>'
+        fields.innerHTML = orders ? '<p>暂无可用套餐，请先在套餐管理中上架套餐。</p>' : '<p>请先启用一个软件版本。</p>'
         return
       }
       const content = item ? orders
         ? `<p>订单 ${escape(item.order_no)} · ${escape(item.username)} · ${escape(item.package_name)}</p><p>${orderPeriod(item)}</p>
            <p class="admin-note">请确认已在收款渠道完成退款。本操作只撤销该订单对应的授权区间，不会退回资金或移动后续订单的时间。</p>`
-        : `<p>${escape(item.name)} · ${escape(item.role_name)} · ${item.days} 天</p><p class="admin-note">上下架只影响新订单，已有订单继续按原授权时间执行。</p>`
+        : `<p>${escape(item.name)} · ${escape(plan(item.plan))} · ${item.days} 天</p><p class="admin-note">上下架只影响新订单，已有订单继续按原授权时间执行。</p>`
         : orders
           ? `<label>付款渠道订单号<input name="order_no" required maxlength="128" autocomplete="off"></label>
              <label>查找用户<input name="keyword" placeholder="输入用户名或编号" autocomplete="off"></label>
@@ -130,7 +131,7 @@ export function renderPurchases (tab, host) {
              <label>实际付款时间（本地时间）<input name="paid_at" type="datetime-local" step="1" required></label>
              <div class="sub">同一用户的多笔订单请按付款时间从早到晚录入。</div>`
           : `<label>套餐名称<input name="name" required maxlength="64"></label>
-             <label>业务角色<select name="permission_id" required><option value="">请选择角色</option></select></label>
+             <label>价格（元）<input name="price" type="number" required min="0" step="0.01"></label>
              <label>软件版本等级<select name="plan" required></select></label>
              <div class="sub" data-access aria-live="polite"></div>
              <label>有效天数<input name="days" type="number" required min="1" max="3650" step="1"></label>`
@@ -141,19 +142,20 @@ export function renderPurchases (tab, host) {
       const form = fields.querySelector('form')
       const el = form.elements
       if (!item) {
-        const select = orders ? el.package_id : el.permission_id
-        for (const o of options) select.add(new Option(orders ? [o.name, o.role_name, choices.find(p => p.id === o.plan)?.name ?? o.plan, o.days + ' 天'].join(' · ') : o.name, o.id))
-        if (orders) setupUserSearch(form)
-        else {
-          for (const p of choices) el.plan.add(new Option(p.name, p.id))
-          el.plan.value = 'basic'
-          select.onchange = el.plan.onchange = () => {
-            const group = options.find(o => o.id === Number(select.value))
-            const version = choices.find(p => p.id === el.plan.value)
-            const effective = group?.grants.filter(key => version?.grants.includes(key)) ?? []
-            form.querySelector('[data-access]').textContent = !group ? '' : effective.length
-              ? '套餐开放功能：' + effective.map(key => data.catalog[key]).join('、') : '该角色与版本没有共同开放的功能'
+        if (orders) {
+          for (const o of options) {
+            const version = choices.find(p => p.id === o.plan)?.name ?? o.plan
+            el.package_id.add(new Option([o.name, version, o.days + ' 天', money(o.price)].join(' · '), o.id))
           }
+          setupUserSearch(form)
+        } else {
+          for (const p of options) el.plan.add(new Option(p.name, p.id))
+          el.plan.onchange = () => {
+            const version = options.find(p => p.id === el.plan.value)
+            form.querySelector('[data-access]').textContent = version.grants.length
+              ? '套餐开放功能为' + version.grants.map(key => data.catalog[key]).join('、') : '该版本未开放任何功能'
+          }
+          el.plan.onchange()
         }
       }
       form.querySelector('[type=button]').onclick = () => dialog.close()
@@ -173,7 +175,7 @@ export function renderPurchases (tab, host) {
         } else if (!item) {
           const name = el.namedItem('name').value.trim()
           if (!name) { error.textContent = '请填写套餐名称'; return }
-          Object.assign(body, { name, permission_id: Number(el.permission_id.value), plan: el.plan.value, days: Number(el.days.value) })
+          Object.assign(body, { name, price: Number(el.price.value), plan: el.plan.value, days: Number(el.days.value) })
         }
         const controls = dialog.querySelectorAll('button,input,textarea,select')
         controls.forEach(c => { c.disabled = true })

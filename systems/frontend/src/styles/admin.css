@@ -42,7 +42,8 @@
 #view-admin dialog legend{font-size:14px;font-weight:650}
 #view-admin .grant-actions{margin:4px 0 12px}
 #view-admin .grant-actions button{font-size:13px;min-height:30px;padding:4px 12px}
-#view-admin [data-grants]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:8px}
+#view-admin [data-grants] section{display:grid;margin-top:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr));gap:8px}
+#view-admin [data-grants] strong{grid-column:1/-1;color:var(--muted);font-size:13px}
 #view-admin [data-grants] label{margin:0;display:flex;align-items:center;gap:8px;cursor:pointer;min-height:32px;font-weight:500}
 #view-admin [data-grants] input{margin:0;width:16px;height:16px;flex:none;accent-color:var(--brand)}
 #view-admin .admin-page{flex-wrap:wrap}

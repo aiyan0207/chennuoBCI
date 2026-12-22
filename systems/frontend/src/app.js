@@ -1,5 +1,5 @@
 import { api } from './api/client.js'
-import { renderAdmin } from './admin.js'
+import { renderAdmin } from './admin/index.js'
 import { initRouter, navigateTo, resolveRoute } from './router.js'
 import { mountPages } from './pages/index.js'
 mountPages()
@@ -180,7 +180,7 @@ function canOpen (page) {
 }
 function applyPermissions (root) {
   root.querySelectorAll('[data-permission]').forEach(el => {
-    el.classList.toggle('permission-denied', !can(el.dataset.permission))
+    el.classList.toggle('permission-denied', !el.dataset.permission.split(' ').every(can))
   })
 }
 
@@ -220,9 +220,16 @@ function applyAccount (user) {
     el.classList.toggle('permission-denied', !canOpen(el.dataset.view))
   })
   applyPermissions(app)
+  const referenceMode = document.getElementById('referenceMode')
+  referenceMode.disabled = !can('processing.reference')
+  if (referenceMode.disabled) referenceMode.value = 'recorded'
+  if (can('analysis.bandpower') && !can('analysis.psd')) {
+    const selector = document.getElementById('spectrumChannel').closest('label')
+    document.getElementById('bandCards').previousElementSibling.append(selector)
+  }
   topuser.textContent = sideuser.textContent = user.username
   adminLink.hidden = user.role !== 'admin'
-  document.getElementById('accountIdentity').textContent = user.username + (adminLink.hidden ? '' : ' · 管理员')
+  document.getElementById('accountIdentity').textContent = user.username
   const now = user.server_time ?? Date.now() / 1000
   const deadlines = [user.expires_at, user.plan_expires_at, user.purchase?.expires_at].filter(t => t > now)
   clearTimeout(entitlementTimer)
@@ -238,7 +245,7 @@ function applyAccount (user) {
     details.append(el)
     return el
   }
-  line(user.role_name + ' · ' + (user.effective_plan_name || user.effective_plan))
+  line((user.role === 'admin' ? '管理员' : '客户') + ' · ' + (user.effective_plan_name || user.effective_plan))
   if (user.purchase) line(user.purchase.package_name + ' 至 ' + format(user.purchase.expires_at))
   else if (user.plan_expires_at > now) line('软件版本等级有效至 ' + format(user.plan_expires_at))
   const validity = line(user.expires_at ? '账号有效至 ' + format(user.expires_at) : '账号长期有效')
@@ -469,6 +476,11 @@ function renderAnalysisState (state) {
   bar.style.width = value + '%'
   steps.innerHTML = order
     .filter(function (stage) {
+      if (stage === 'ica') return can('processing.ica')
+      if (stage === 'rereference') return can('processing.reference')
+      if (stage === 'epoching' || stage === 'erp') return can('analysis.erp')
+      if (stage === 'spectrum' || stage === 'channels') return can('analysis.psd') || can('analysis.bandpower')
+      if (stage === 'quality') return can('quality.read')
       return stage !== 'queued'
     })
     .map(function (stage) {
@@ -1773,7 +1785,7 @@ function renderPreflight () {
   document.getElementById('detectFlatChannels').checked =
     saved.detectFlatChannels !== false
   document.getElementById('referenceMode').value =
-    saved.referenceMode || 'average'
+    can('processing.reference') ? (saved.referenceMode || 'average') : 'recorded'
   document.getElementById('referenceChannels').value =
     saved.referenceChannels || 'A1,A2'
   document.getElementById('eventLabels').value = saved.eventLabels || ''
@@ -1853,7 +1865,7 @@ function selectFile (id) {
   document.getElementById('detectFlatChannels').checked =
     settings.detectFlatChannels !== false
   document.getElementById('referenceMode').value =
-    settings.referenceMode || 'average'
+    can('processing.reference') ? (settings.referenceMode || 'average') : 'recorded'
   document.getElementById('referenceChannels').value =
     settings.referenceChannels || 'A1,A2'
   document.getElementById('eventLabels').value = settings.eventLabels || ''
@@ -2389,13 +2401,13 @@ function updateProcessingChecks () {
   if (hi !== null && (!Number.isFinite(hi) || hi <= 0 || hi >= ny))
     errors.push('低通频率必须大于 0 且低于 Nyquist 频率。')
   if (lo === null && hi === null) errors.push('至少设置一个高通或低通频率。')
-  if (hi !== null && hi <= Math.max(1, lo || 1))
+  if (can('processing.ica') && hi !== null && hi <= Math.max(1, lo || 1))
     errors.push('ICA 拟合使用至少 1 Hz 高通；低通频率必须高于拟合高通。')
   if (lo !== null && hi !== null && lo >= hi)
     errors.push('高通频率必须低于低通频率。')
   if (nt !== null && (!Number.isFinite(nt) || nt <= 0 || nt >= ny))
     errors.push('陷波频率必须大于 0 且低于 Nyquist 频率。')
-  if (duration < 2) errors.push('记录至少需要 2 秒数据才能计算 Welch 功率谱。')
+  if ((can('analysis.psd') || can('analysis.bandpower')) && duration < 2) errors.push('记录至少需要 2 秒数据才能计算 Welch 功率谱。')
   if (layout === 'recorded' && !positions.length)
     errors.push(
       '记录没有电极坐标；请选择一个与通道标签匹配的标准布局，或明确选择不应用布局。'
@@ -2423,24 +2435,26 @@ function updateProcessingChecks () {
       }))
   )
     errors.push('连接乳突参考需填写至少两个当前记录中存在的通道名。')
-  if (!Number.isFinite(tmin) || !Number.isFinite(tmax) || tmin >= tmax)
-    errors.push('事件分段开始时间必须是小于结束时间的有效数值。')
-  if (
-    !Number.isFinite(bmin) ||
-    !Number.isFinite(bmax) ||
-    bmin < tmin ||
-    bmax > tmax ||
-    bmin >= bmax
-  )
-    errors.push('基线范围必须位于事件分段内，且开始早于结束。')
-  if (!Number.isFinite(threshold) || threshold <= 0)
-    errors.push('坏段峰峰值阈值必须是正数。')
-  if (
-    chosen.some(function (label) {
-      return !labels.includes(label)
-    })
-  )
-    errors.push('筛选事件标签中有标签不存在于当前记录。')
+  if (can('analysis.erp')) {
+    if (!Number.isFinite(tmin) || !Number.isFinite(tmax) || tmin >= tmax)
+      errors.push('事件分段开始时间必须是小于结束时间的有效数值。')
+    if (
+      !Number.isFinite(bmin) ||
+      !Number.isFinite(bmax) ||
+      bmin < tmin ||
+      bmax > tmax ||
+      bmin >= bmax
+    )
+      errors.push('基线范围必须位于事件分段内，且开始早于结束。')
+    if (!Number.isFinite(threshold) || threshold <= 0)
+      errors.push('坏段峰峰值阈值必须是正数。')
+    if (
+      chosen.some(function (label) {
+        return !labels.includes(label)
+      })
+    )
+      errors.push('筛选事件标签中有标签不存在于当前记录。')
+  }
   if (
     (m.units || []).length &&
     new Set(
@@ -2470,7 +2484,7 @@ function updateProcessingChecks () {
         errors.map(esc).join('<br>') +
         '</div>'
       : '<div class="callout processing-validation-ok">参数检查通过。' +
-        (events.length
+        (!can('analysis.erp') ? '' : events.length
           ? '将生成事件锁定结果。'
           : '当前没有可用事件，运行后仍可查看预处理和频谱结果，但不会生成 ERP。') +
         '</div>')
@@ -2524,7 +2538,7 @@ async function analyze (icaExclude) {
       method: 'POST',
       body: JSON.stringify({
         background: true,
-        ica_exclude: Array.isArray(icaExclude) ? icaExclude : [],
+        ica_exclude: can('processing.ica') && Array.isArray(icaExclude) ? icaExclude : [],
         low_hz: low.value.trim() ? Number(low.value) : null,
         high_hz: high.value.trim() ? Number(high.value) : null,
         notch_hz: notch.value.trim() ? Number(notch.value) : null,
@@ -2538,15 +2552,15 @@ async function analyze (icaExclude) {
           .filter(Boolean),
         detect_flat_channels:
           document.getElementById('detectFlatChannels').checked,
-        reference: document.getElementById('referenceMode').value,
-        reference_channels: document
+        reference: can('processing.reference') ? document.getElementById('referenceMode').value : 'recorded',
+        reference_channels: !can('processing.reference') ? [] : document
           .getElementById('referenceChannels')
           .value.split(',')
           .map(function (x) {
             return x.trim()
           })
           .filter(Boolean),
-        event_labels: document
+        event_labels: !can('analysis.erp') ? [] : document
           .getElementById('eventLabels')
           .value.split(',')
           .map(function (x) {
@@ -2562,7 +2576,7 @@ async function analyze (icaExclude) {
         )
       })
     })
-    if (job && job.spectrum && job.bandpower) {
+    if (job?.derived_version) {
       updateState({
         status: 'complete',
         stage: 'complete',
@@ -2744,17 +2758,10 @@ function renderPreprocessingSummary (d) {
       ' · 重参考 ' +
       (prep.reference || '未提供') +
       refs +
-      ' · ERP 通过/拒绝 ' +
-      accepted +
-      '/' +
-      rejected +
-      ' 段 · ICA ' +
-      (prep.ica
-        ? prep.ica.components +
-          ' 成分 / 排除 ' +
-          (prep.ica.excluded_components || []).length +
-          ' 个'
-        : '未完成')
+      (can('analysis.erp') ? ' · ERP 通过/拒绝 ' + accepted + '/' + rejected + ' 段' : '') +
+      (can('processing.ica') ? ' · ICA ' + (prep.ica
+        ? prep.ica.components + ' 成分 / 排除 ' + (prep.ica.excluded_components || []).length + ' 个'
+        : '未完成') : '')
   document
     .getElementById('resultProvenance')
     .insertAdjacentHTML(
@@ -2984,32 +2991,34 @@ function showAnalysis (d) {
       )
     })
     .join('')
-  specSelect.value = d.spectrum.channel
-  spectrumMeta.textContent =
-    d.spectrum.method +
-    ' · 通道 ' +
-    d.spectrum.channel +
-    ' · ' +
-    d.spectrum.unit +
-    ' · ' +
-    d.spectrum.window_seconds +
-    ' s Hann 窗 / ' +
-    Math.round(d.spectrum.overlap * 100) +
-    '% 重叠'
-  draw(
-    'specCanvas',
-    d.spectrum.frequencies_hz,
-    d.spectrum.psd,
-    'Hz',
-    Math.min(40, d.spectrum.frequencies_hz.at(-1))
-  )
+  if (d.spectrum) {
+    specSelect.value = d.spectrum.channel
+    spectrumMeta.textContent =
+      d.spectrum.method +
+      ' · 通道 ' +
+      d.spectrum.channel +
+      ' · ' +
+      d.spectrum.unit +
+      ' · ' +
+      d.spectrum.window_seconds +
+      ' s Hann 窗 / ' +
+      Math.round(d.spectrum.overlap * 100) +
+      '% 重叠'
+    draw(
+      'specCanvas',
+      d.spectrum.frequencies_hz,
+      d.spectrum.psd,
+      'Hz',
+      Math.min(40, d.spectrum.frequencies_hz.at(-1))
+    )
+  }
   var quality = d.quality || {},
     meta = d.source_metadata || {}
   renderResultDiagnostics(d)
   renderPreprocessingSummary(d)
   renderEventRelated(d.event_related)
   document.getElementById('resultSummary').innerHTML = [
-    ['通道数', channels.length + ''],
+    ['通道数', meta.channels?.length ?? (channels.length || '未知')],
     [
       '采样率',
       (meta.sampling_rate_hz || '未知') + (meta.sampling_rate_hz ? ' Hz' : '')
@@ -3021,6 +3030,7 @@ function showAnalysis (d) {
     ],
     ['质量分数', quality.score == null ? '未计算' : quality.score + ' / 100']
   ]
+    .filter(x => can('quality.read') || !x[0].startsWith('质量'))
     .map(function (x) {
       return (
         '<article class="result-kpi"><span>' +
@@ -3031,7 +3041,7 @@ function showAnalysis (d) {
       )
     })
     .join('')
-  var bands = Object.entries(d.bandpower.bands)
+  var bands = Object.entries(d.bandpower?.bands || {})
   bandCards.innerHTML = bands
     .map(function (x) {
       var p = x[1].power
@@ -3043,7 +3053,7 @@ function showAnalysis (d) {
         '</strong><small>' +
         x[1].range_hz.join('–') +
         ' Hz · ' +
-        esc(d.spectrum.unit) +
+        esc((d.spectrum?.unit || channels[0]?.unit || '').replace('/Hz', '')) +
         '</small></article>'
       )
     })
@@ -3067,7 +3077,7 @@ function showAnalysis (d) {
         '</th>' +
         bands
           .map(function (x) {
-            var val = item.bands[x[0]].power
+            var val = item.bands?.[x[0]]?.power
             return (
               '<td>' +
               (val == null ? '—' : Number(val).toPrecision(5)) +
@@ -3140,6 +3150,7 @@ function showAnalysisFailure (report) {
       meta.duration_seconds ? formatDuration(meta.duration_seconds) : '未知'
     ]
   ]
+    .filter(x => can('quality.read') || !x[0].startsWith('质量'))
     .map(function (x) {
       return (
         '<article class="result-kpi"><span>' +
@@ -3243,27 +3254,29 @@ function changeSpectrumChannel () {
       return x.channel === selectedChannel
     })
   if (item) {
-    var spectrum = data.spectrum || {},
-      windowSeconds = spectrum.window_seconds || 2,
-      overlap = spectrum.overlap == null ? 0.5 : spectrum.overlap
-    spectrumMeta.textContent =
-      (lastAnalysis ? 'Welch' : '部分结果 · Welch') +
-      ' · 通道 ' +
-      item.channel +
-      ' · ' +
-      item.unit +
-      ' · ' +
-      windowSeconds +
-      ' s Hann 窗 / ' +
-      Math.round(overlap * 100) +
-      '% 重叠'
-    draw(
-      'specCanvas',
-      item.frequencies_hz,
-      item.psd,
-      'Hz',
-      Math.min(40, item.frequencies_hz.at(-1))
-    )
+    if (item.psd && item.frequencies_hz?.length) {
+      var spectrum = data.spectrum || {},
+        windowSeconds = spectrum.window_seconds || 2,
+        overlap = spectrum.overlap == null ? 0.5 : spectrum.overlap
+      spectrumMeta.textContent =
+        (lastAnalysis ? 'Welch' : '部分结果 · Welch') +
+        ' · 通道 ' +
+        item.channel +
+        ' · ' +
+        item.unit +
+        ' · ' +
+        windowSeconds +
+        ' s Hann 窗 / ' +
+        Math.round(overlap * 100) +
+        '% 重叠'
+      draw(
+        'specCanvas',
+        item.frequencies_hz,
+        item.psd,
+        'Hz',
+        Math.min(40, item.frequencies_hz.at(-1))
+      )
+    }
     var bands = Object.entries(item.bands || {})
     bandCards.innerHTML =
       bands
@@ -3277,7 +3290,7 @@ function changeSpectrumChannel () {
             '</strong><small>' +
             esc((x[1].range_hz || []).join('–')) +
             ' Hz · ' +
-            esc(item.unit.replace('/Hz', '')) +
+            esc((item.unit || '').replace('/Hz', '')) +
             '</small></article>'
           )
         })
@@ -3419,13 +3432,13 @@ function loadRawEegWindow () {
     windowSeconds = Number(document.getElementById('rawEegWindow').value) || 10,
     end = Math.min(rawEegDuration, start + windowSeconds),
     channels = rawEegVisible.slice(),
-    filtered = document
+    filtered = can('processing.filter') && document
       .getElementById('rawEegFiltered')
       .classList.contains('active'),
     hp = filtered ? document.getElementById('rawEegHighpass').value : '',
     lp = filtered ? document.getElementById('rawEegLowpass').value : '',
     notchValue = filtered ? document.getElementById('rawEegNotch').value : '',
-    reference = document.getElementById('rawEegMontage').value
+    reference = can('processing.reference') ? document.getElementById('rawEegMontage').value : 'recorded'
   document.getElementById('rawEegRange').textContent =
     start.toFixed(1) +
     '–' +
@@ -3809,7 +3822,7 @@ async function downloadReport (item, button) {
 async function canExport () {
   try {
     const user = await api('/api/me', { cache: 'no-store' })
-    if (user.id === accountInfo.id && user.permissions.includes('analysis.export')) return true
+    if (user.id === accountInfo.id && user.permissions.join() === accountInfo.permissions.join() && user.permissions.includes('analysis.export')) return true
     applyAccount(user)
     alert('当前账号没有导出分析明细的权限。')
   } catch (err) { alert(err.message) }
@@ -3837,7 +3850,7 @@ async function downloadJSON () {
   if (reportMsg) reportMsg.textContent = '已导出当前分析结果 JSON。'
 }
 async function downloadBandCSV () {
-  if (!await canExport()) return
+  if (!can('analysis.bandpower') || !await canExport()) return
   var data = lastAnalysis || lastFailureReport
   if (!data) {
     if (reportMsg) reportMsg.textContent = '尚无分析结果。'
@@ -3857,7 +3870,7 @@ async function downloadBandCSV () {
         (b.range_hz || [])[0] ?? '',
         (b.range_hz || [])[1] ?? '',
         b.power ?? '',
-        item.unit || ''
+        (item.unit || '').replace('/Hz', '')
       ])
     })
   })

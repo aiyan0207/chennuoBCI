@@ -4,11 +4,12 @@ from contextlib import closing
 import hashlib, hmac, json, logging, os, secrets, shutil, time, uuid, threading, tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from . import server as storage
 from .admin import register_admin
+from .permissions import ROUTES, check_routes
 from .purchases import apply_purchase
 from .core import EEGError, load_recording, quality_report, filter_recording, psd, bandpower, align_events, preprocess_event_related
 
@@ -32,30 +33,36 @@ def account(uid, version=None):
     with closing(storage.connect()) as db:
         db.execute("BEGIN")
         row = db.execute("""SELECT id, username, role, plan, plan_expires_at, status, session_version,
-                            permission_id, starts_at, expires_at FROM users WHERE id=?""", (uid,)).fetchone()
+                            starts_at, expires_at FROM users WHERE id=?""", (uid,)).fetchone()
         if row:
             row = apply_purchase(db, dict(row))
             plan_id = storage.effective_plan(row)
             plan = db.execute("SELECT name FROM software_plans WHERE id=?", (plan_id,)).fetchone()
             row = {**row, "permissions": storage.user_permissions(db, row, plan_id=plan_id),
-                   "role_name": storage.role_name(db, row), "effective_plan": plan_id,
+                   "effective_plan": plan_id,
                    "effective_plan_name": plan[0] if plan else "未知版本"}
     if not row or storage.account_state(row) != "active" or (version is not None and version != row["session_version"]):
         raise HTTPException(401, "登录已失效，请重新登录")
     return row
 
 def profile(row):
-    return {**{k: row[k] for k in ("id", "username", "role", "role_name", "plan", "plan_expires_at", "starts_at", "expires_at")},
+    return {**{k: row[k] for k in ("id", "username", "role", "plan", "plan_expires_at", "starts_at", "expires_at")},
             "server_time": time.time(),
             "effective_plan": row["effective_plan"], "effective_plan_name": row["effective_plan_name"],
             "permissions": row["permissions"], "purchase": row.get("purchase")}
 
-def current_user(request: Request, *any_of: str) -> int:
+def current_user(request: Request) -> int:
+    if hasattr(request.state, "account"):
+        return request.state.account["id"]
     session = storage.verify(request.cookies.get("eeg_session", ""))
     if not session:
         raise HTTPException(401, "请先登录")
     request.state.account = account(*session)
-    if any_of and not set(any_of).intersection(request.state.account["permissions"]):
+    path = request.scope["route"].path
+    if path == "/api/me" or path.startswith("/api/admin/"):
+        return request.state.account["id"]
+    allowed = ROUTES.get(request.method + " " + path, set())
+    if not allowed.intersection(request.state.account["permissions"]):
         raise HTTPException(403, "当前账号没有此操作权限，请联系管理员")
     return request.state.account["id"]
 
@@ -93,8 +100,8 @@ async def register(request: Request,response: Response):
     c=storage.connect()
     try:
         now = time.time()
-        cur=c.execute("insert into users(username,salt,password_hash,created_at,last_login_at,permission_id) values(?,?,?,?,?,?)",
-                      (username,salt,ph,now,now,storage.default_role_id(c))); c.commit()
+        cur=c.execute("insert into users(username,salt,password_hash,created_at,last_login_at) values(?,?,?,?,?)",
+                      (username,salt,ph,now,now)); c.commit()
     except Exception as e:
         c.close()
         if "UNIQUE" in str(e): raise HTTPException(409,"用户名已存在")
@@ -123,9 +130,13 @@ def logout(response: Response):
     response.delete_cookie("eeg_session",httponly=True,samesite="strict")
     return {"ok":True}
 
+# Every workspace route below must pass the registered operation check.
+app.router.dependencies.append(Depends(current_user))
+
+
 @app.get("/api/folders")
 def folders(request: Request):
-    uid=current_user(request, "project.read", "recording.read"); c=storage.connect()
+    uid=current_user(request); c=storage.connect()
     rows=c.execute("""SELECT p.id,p.name,p.created,count(f.id) AS record_count
         FROM folders p LEFT JOIN files f ON f.folder=p.id AND f.owner=p.owner
         WHERE p.owner=? GROUP BY p.id ORDER BY p.id DESC""",(uid,)).fetchall(); c.close()
@@ -133,7 +144,7 @@ def folders(request: Request):
 
 @app.post("/api/folders",status_code=201)
 async def create_folder(request: Request):
-    uid=current_user(request, "project.create"); d=await payload(request); name=str(d.get("name","")).strip()
+    uid=current_user(request); d=await payload(request); name=str(d.get("name","")).strip()
     if not name or len(name)>80: raise HTTPException(400,"文件夹名称不能为空且不超过 80 字")
     c=storage.connect()
     if c.execute("select 1 from folders where owner=? and lower(trim(name))=lower(?)",(uid,name)).fetchone():
@@ -144,7 +155,7 @@ async def create_folder(request: Request):
 
 @app.get("/api/files")
 def files(request: Request):
-    uid=current_user(request, "recording.read", "quality.read", "processing.read")
+    uid=current_user(request)
     if "recording.read" not in request.state.account["permissions"]:
         with closing(storage.connect()) as db:
             return [dict(r) for r in db.execute("SELECT id,name FROM files WHERE owner=? ORDER BY id DESC", (uid,))]
@@ -237,7 +248,7 @@ def _validated_upload_metadata(uid: int, names: list[str], data: dict[str,Any]) 
     return primary,rate,units,folder,display_name
 
 
-def _commit_staged_upload(uid: int, stage_dir: Path, names: list[str], data: dict[str,Any]) -> dict[str,Any]:
+def _commit_staged_upload(uid: int, stage_dir: Path, names: list[str], data: dict[str,Any], *, show_quality: bool) -> dict[str,Any]:
     primary,rate,units,folder,display_name=_validated_upload_metadata(uid,names,data)
     dest_dir=storage.DATA/secrets.token_hex(12); dest_dir.mkdir(parents=True,exist_ok=False)
     c=storage.connect()
@@ -265,7 +276,7 @@ def _commit_staged_upload(uid: int, stage_dir: Path, names: list[str], data: dic
                        rec.checksum,meta,created))
         c.commit()
         return {"id":cur.lastrowid,"name":display_name,"created":created,"file_size_bytes":dest.stat().st_size,
-                "metadata":rec.metadata(),"quality":quality_report(rec)}
+                "metadata":rec.metadata(),"quality":quality_report(rec) if show_quality else None}
     except HTTPException:
         shutil.rmtree(dest_dir,ignore_errors=True); c.rollback(); raise
     except Exception as e:
@@ -296,7 +307,7 @@ def _cleanup_expired_uploads() -> None:
 
 @app.post("/api/files",status_code=201)
 async def upload(request: Request):
-    uid=current_user(request, "recording.upload")
+    uid=current_user(request)
     try:
         async with request.form(max_files=MAX_UPLOAD_FILES,max_fields=50) as form:
             uploads=[item for item in form.getlist("files") if hasattr(item,"filename") and hasattr(item,"read")]
@@ -317,7 +328,7 @@ async def upload(request: Request):
                             total+=len(chunk)
                             if total>MAX_UPLOAD: raise HTTPException(413,"单次上传总大小不能超过 1 GB")
                             output.write(chunk)
-                result=_commit_staged_upload(uid,stage,names,data)
+                result=_commit_staged_upload(uid,stage,names,data,show_quality="quality.read" in request.state.account["permissions"])
             except Exception:
                 shutil.rmtree(stage,ignore_errors=True)
                 raise
@@ -332,7 +343,7 @@ async def upload(request: Request):
 
 @app.post("/api/uploads",status_code=201)
 async def create_chunk_upload(request: Request):
-    uid=current_user(request, "recording.upload"); data=await payload(request)
+    uid=current_user(request); data=await payload(request)
     specs=data.get("files")
     if not isinstance(specs,list) or not specs or len(specs)>MAX_UPLOAD_FILES:
         raise HTTPException(400,"分片上传文件清单无效")
@@ -359,7 +370,7 @@ async def create_chunk_upload(request: Request):
 
 @app.get("/api/uploads/{upload_id}")
 def chunk_upload_status(upload_id: str,request: Request):
-    stage,manifest=_chunk_session(upload_id,current_user(request, "recording.upload"))
+    stage,manifest=_chunk_session(upload_id,current_user(request))
     files=[]
     for i,item in enumerate(manifest["files"]):
         folder=stage/"chunks"/str(i)
@@ -372,7 +383,7 @@ def chunk_upload_status(upload_id: str,request: Request):
 
 @app.put("/api/uploads/{upload_id}/files/{file_index}/chunks/{chunk_index}")
 async def receive_upload_chunk(upload_id: str,file_index: int,chunk_index: int,request: Request):
-    stage,manifest=_chunk_session(upload_id,current_user(request, "recording.upload"))
+    stage,manifest=_chunk_session(upload_id,current_user(request))
     if file_index<0 or file_index>=len(manifest["files"]): raise HTTPException(404,"上传文件索引无效")
     item=manifest["files"][file_index]; chunk_size=int(manifest["chunk_size"]); chunk_count=int(item["chunks"])
     if chunk_index<0 or chunk_index>=chunk_count: raise HTTPException(404,"分片索引无效")
@@ -399,7 +410,7 @@ async def receive_upload_chunk(upload_id: str,file_index: int,chunk_index: int,r
 
 @app.post("/api/uploads/{upload_id}/complete",status_code=201)
 async def complete_chunk_upload(upload_id: str,request: Request):
-    uid=current_user(request, "recording.upload"); stage,manifest=_chunk_session(upload_id,uid)
+    uid=current_user(request); stage,manifest=_chunk_session(upload_id,uid)
     names=[item["name"] for item in manifest["files"]]
     for i,item in enumerate(manifest["files"]):
         chunk_folder=stage/"chunks"/str(i); target=stage/"files"/Path(*PurePosixPath(item["name"]).parts)
@@ -417,7 +428,7 @@ async def complete_chunk_upload(upload_id: str,request: Request):
                 with part.open("rb") as source: shutil.copyfileobj(source,output,1024*1024)
         if target.stat().st_size!=int(item["size"]):
             raise HTTPException(400,f"文件“{item['name']}”合并后的大小不匹配")
-    result=_commit_staged_upload(uid,stage,names,manifest["metadata"])
+    result=_commit_staged_upload(uid,stage,names,manifest["metadata"],show_quality="quality.read" in request.state.account["permissions"])
     shutil.rmtree(stage,ignore_errors=True)
     return result
 
@@ -428,7 +439,7 @@ def owned_file(fid: int,uid: int):
 
 @app.get("/api/files/{fid}")
 def file_detail(fid: int,request: Request):
-    row=owned_file(fid,current_user(request, "recording.read", "quality.read", "processing.read"))
+    row=owned_file(fid,current_user(request))
     try:
         rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
         file_size=Path(row["path"]).stat().st_size
@@ -441,18 +452,23 @@ def file_detail(fid: int,request: Request):
     event_source="embedded" if embedded_events else "linked" if linked_events else "none"
     displayed_events=embedded_events if embedded_events else linked_events
     if "recording.read" not in request.state.account["permissions"]:
-        detail = {"id": row["id"], "quality": quality_report(rec)}
+        detail = {"id": row["id"], "quality": quality_report(rec) if "quality.read" in request.state.account["permissions"] else None}
         if "processing.read" in request.state.account["permissions"]:
             detail["metadata"] = rec.metadata()
         return detail
     return {"id":row["id"],"name":row["name"],"created":row["created"],"file_size_bytes":file_size,
-            "metadata":rec.metadata(),"quality":quality_report(rec) if {"processing.read", "quality.read"}.intersection(request.state.account["permissions"]) else None,
+            "metadata":rec.metadata(),"quality":quality_report(rec) if "quality.read" in request.state.account["permissions"] else None,
             "embedded_events":embedded_events,"linked_events":linked_events,
             "displayed_events":displayed_events,"event_annotation_source":event_source}
 
 @app.get("/api/files/{fid}/signal")
 def signal_preview(fid: int,request: Request,channel: str | None=None,channels: str | None=None,start: float=0,end: float | None=None,points: int=1800,highpass: float | None=None,lowpass: float | None=None,notch: float | None=None,reference: str="recorded"):
-    row=owned_file(fid,current_user(request, "processing.read"))
+    row=owned_file(fid,current_user(request))
+    grants = request.state.account["permissions"]
+    if "processing.filter" not in grants and any(v is not None for v in (highpass, lowpass, notch)):
+        raise HTTPException(403, "当前版本未开放滤波预览")
+    if "processing.reference" not in grants and reference != "recorded":
+        raise HTTPException(403, "当前版本未开放重参考")
     try:
         import numpy as np
         rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
@@ -501,7 +517,7 @@ def signal_preview(fid: int,request: Request,channel: str | None=None,channels: 
 
 @app.post("/api/files/{fid}/events",status_code=201)
 async def link_events(fid: int,request: Request):
-    uid=current_user(request, "event.manage"); row=owned_file(fid,uid); d=await payload(request)
+    uid=current_user(request); row=owned_file(fid,uid); d=await payload(request)
     try:
         rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
         offset=float(d.get("offset_seconds",0))
@@ -512,7 +528,7 @@ async def link_events(fid: int,request: Request):
 
 @app.post("/api/files/{fid}/events/import")
 async def import_event_bdf(fid: int,request: Request):
-    uid=current_user(request, "event.manage"); owned_file(fid,uid)
+    uid=current_user(request); owned_file(fid,uid)
     try:
         async with request.form(max_files=1,max_fields=4) as form:
             event_file=form.get("event_file")
@@ -551,7 +567,7 @@ async def import_event_bdf(fid: int,request: Request):
 
 @app.get("/api/files/{fid}/events")
 def get_file_events(fid: int,request: Request):
-    uid=current_user(request, "recording.read", "processing.read");row=owned_file(fid,uid)
+    uid=current_user(request);row=owned_file(fid,uid)
     try: rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
     except Exception as e: raise HTTPException(422,str(e))
     c=storage.connect();saved=c.execute("select payload,created from events where file_id=? and owner=? order by created desc limit 1",(fid,uid)).fetchone();c.close()
@@ -560,10 +576,62 @@ def get_file_events(fid: int,request: Request):
     return {"embedded":embedded,"linked":linked,"events":embedded+linked,
             "sources":{"embedded":len(embedded),"linked":len(linked)}}
 
+def _analysis_grants(user, options):
+    require_analysis(user)
+    grants = set(user["permissions"])
+    if "processing.filter" not in grants:
+        raise HTTPException(403, "分析需要滤波权限")
+    if "processing.reference" not in grants and (
+            options.get("reference", "recorded") != "recorded" or options.get("reference_channels")):
+        raise HTTPException(403, "当前版本未开放重参考")
+    if "processing.ica" not in grants and (options.get("ica_exclude") or options.get("use_ica")):
+        raise HTTPException(403, "当前版本未开放 ICA")
+    if "analysis.erp" not in grants and (options.get("event_labels") or options.get("compute_erp")):
+        raise HTTPException(403, "当前版本未开放 ERP")
+    return grants
+
+
+def _visible_result(result, grants):
+    """Apply current entitlements to live, historical and partial results without mutating them."""
+    visible = dict(result)
+    if "quality.read" not in grants:
+        visible.pop("quality", None)
+    show_psd = "analysis.psd" in grants
+    show_bands = "analysis.bandpower" in grants
+    if not show_psd:
+        visible.pop("spectrum", None)
+    if not show_bands:
+        visible.pop("bandpower", None)
+    if not show_psd and not show_bands:
+        visible.pop("channel_bandpower", None)
+    elif "channel_bandpower" in visible:
+        fields = {"channel", "unit"}
+        if show_psd:
+            fields.update(("frequencies_hz", "psd"))
+        if show_bands:
+            fields.add("bands")
+        visible["channel_bandpower"] = [{k:v for k,v in item.items() if k in fields}
+                                        for item in visible["channel_bandpower"]]
+    event = dict(result.get("event_related", {}))
+    if "analysis.erp" not in grants:
+        event = {k:v for k,v in event.items() if k in ("ica", "preprocessing")}
+        event["status"] = "skipped"
+    if "processing.ica" not in grants:
+        event.pop("ica", None)
+        for container in (event, visible):
+            if "preprocessing" in container:
+                container["preprocessing"] = {k:v for k,v in container["preprocessing"].items() if k != "ica"}
+        if "provenance" in visible:
+            visible["provenance"] = [step for step in visible["provenance"] if step.get("step") != "ica"]
+    if "event_related" in visible:
+        visible["event_related"] = event
+    return visible
+
+
 @app.post("/api/files/{fid}/analyze")
 async def analyze(fid: int,request: Request,background_tasks: BackgroundTasks):
-    uid=current_user(request, "analysis.run"); row=owned_file(fid,uid); d=await payload(request)
-    require_analysis(account(uid, request.state.account["session_version"]))
+    uid=current_user(request); row=owned_file(fid,uid); d=await payload(request)
+    grants = _analysis_grants(request.state.account, d)
     if d.get("background") is True:
         job_id=uuid.uuid4().hex
         job={"job_id":job_id,"file_id":fid,"owner":uid,"status":"queued","progress":0,
@@ -573,13 +641,16 @@ async def analyze(fid: int,request: Request,background_tasks: BackgroundTasks):
         background_tasks.add_task(_run_analysis_job,job_id,fid,uid,row,d)
         return JSONResponse(status_code=202,content={k:v for k,v in job.items() if k!="owner"})
     try:
-        result=_compute_analysis(row,d)
+        result=_compute_analysis(row,d,grants)
         _save_report_snapshot(uuid.uuid4().hex,row,result)
-        return result
+        current = account(uid, request.state.account["session_version"])
+        if "analysis.read" not in current["permissions"]:
+            raise HTTPException(403, "当前版本未开放分析结果")
+        return _visible_result(result, current["permissions"])
     except HTTPException: raise
     except Exception as e: raise HTTPException(422,str(e))
 
-def _compute_analysis(row,d,progress=None):
+def _compute_analysis(row,d,grants,progress=None):
     """Run the configured preprocessing and event-locked research analysis."""
     state={"source_metadata":None,"partial_result":{}}
     def checkpoint(value,stage,message):
@@ -587,7 +658,7 @@ def _compute_analysis(row,d,progress=None):
     checkpoint(8,"loading","正在读取并校验记录元数据。")
     rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
     state["source_metadata"]=rec.metadata()
-    raw_quality=quality_report(rec)
+    raw_quality=quality_report(rec) if "quality.read" in grants else None
     state["partial_result"]={"quality":raw_quality,"provenance":rec.provenance,
         "preprocessing_checks":{"record_loaded":True,"sampling_rate_hz":rec.sampling_rate,
             "channel_count":len(rec.channels),"units":sorted(set(rec.units)),
@@ -601,35 +672,39 @@ def _compute_analysis(row,d,progress=None):
     checkpoint(16,"electrodes","记录已载入，正在准备电极定位和预处理。")
     out,event_related=preprocess_event_related(rec,events,layout=d.get("layout","recorded"),
         bad_channels=d.get("bad_channels",[]),detect_flat_channels=bool(d.get("detect_flat_channels",True)),
-        reference=d.get("reference","average"),reference_channels=d.get("reference_channels",[]),
+        reference=d.get("reference","average" if "processing.reference" in grants else "recorded"),reference_channels=d.get("reference_channels",[]),
         low_hz=d.get("low_hz",.5),high_hz=d.get("high_hz",45),notch_hz=d.get("notch_hz"),
-        ica_exclude=d.get("ica_exclude",[]),
+        ica_exclude=d.get("ica_exclude",[]), use_ica="processing.ica" in grants, compute_erp="analysis.erp" in grants,
         epoch_tmin=d.get("epoch_tmin",-.2),epoch_tmax=d.get("epoch_tmax",.8),
         baseline_tmin=d.get("baseline_tmin",-.2),baseline_tmax=d.get("baseline_tmax",0),
         reject_peak_to_peak=d.get("reject_peak_to_peak",150),event_labels=labels,
         progress=lambda value,stage,message:checkpoint(value,stage,message))
     channel=d.get("channel") or out.channels[0]
-    checkpoint(90,"spectrum","事件相关结果完成，正在计算重参考数据的频谱摘要。")
-    spectrum=psd(out,channel=channel)
-    state["partial_result"]={"spectrum":spectrum,"selected_channel":channel,"event_related":event_related}
-    main_bandpower=bandpower(spectrum)
-    checkpoint(92,"channels","主通道频谱完成，正在汇总各通道频带功率。")
-    channel_bandpower=[]
-    for index,name in enumerate(out.channels):
-        channel_spectrum=spectrum if name==channel else psd(out,channel=name)
-        channel_bandpower.append({"channel":name,"bands":bandpower(channel_spectrum)["bands"],
-                                  "frequencies_hz":channel_spectrum["frequencies_hz"],
-                                  "psd":channel_spectrum["psd"],"unit":channel_spectrum["unit"]})
-        state["partial_result"]["channel_bandpower"]=channel_bandpower
-        checkpoint(92+int(4*(index+1)/max(1,len(out.channels))),"channels",
-                   "正在计算各通道结果（%d/%d）。"%(index+1,len(out.channels)))
-    checkpoint(97,"quality","频谱与通道汇总完成，正在生成质量检查摘要。")
-    result={"source_metadata":rec.metadata(),"derived_version":out.version,"provenance":out.provenance,
-            "spectrum":spectrum,"bandpower":main_bandpower,"channel_bandpower":channel_bandpower,
-            "quality":raw_quality,"preprocessing":event_related.get("preprocessing",{}),
-            "event_related":event_related}
-    state["partial_result"]=result
-    return result
+    result = {"source_metadata":rec.metadata(), "derived_version":out.version, "provenance":out.provenance,
+              "quality":raw_quality, "preprocessing":event_related.get("preprocessing",{}),
+              "event_related":event_related, "selected_channel":channel}
+    state["partial_result"] = result
+    if "analysis.psd" in grants or "analysis.bandpower" in grants:
+        checkpoint(90, "spectrum", "正在计算预处理后的频谱摘要。")
+        spectrum = psd(out, channel=channel)
+        if "analysis.psd" in grants:
+            result["spectrum"] = spectrum
+        if "analysis.bandpower" in grants:
+            result["bandpower"] = bandpower(spectrum)
+        result["channel_bandpower"] = []
+        for index, name in enumerate(out.channels):
+            channel_spectrum = spectrum if name == channel else psd(out, channel=name)
+            item = {"channel": name, "unit": channel_spectrum["unit"]}
+            if "analysis.psd" in grants:
+                item.update(frequencies_hz=channel_spectrum["frequencies_hz"], psd=channel_spectrum["psd"])
+            if "analysis.bandpower" in grants:
+                item["bands"] = bandpower(channel_spectrum)["bands"]
+            result["channel_bandpower"].append(item)
+            checkpoint(92+int(4*(index+1)/max(1,len(out.channels))), "channels",
+                       "正在计算各通道结果（%d/%d）。"%(index+1,len(out.channels)))
+    checkpoint(97, "summary", "正在汇总分析结果。")
+    return _visible_result(result, grants)
+
 
 def _run_analysis_job(job_id,fid,uid,row,d):
     def progress(value,stage,message,state):
@@ -639,8 +714,8 @@ def _run_analysis_job(job_id,fid,uid,row,d):
                 job.update(status="running",progress=value,stage=stage,message=message,
                             source_metadata=state.get("source_metadata"),partial_result=state.get("partial_result",{}))
     try:
-        require_analysis(account(uid))
-        result=_compute_analysis(row,d,progress)
+        grants = _analysis_grants(account(uid), d)
+        result=_compute_analysis(row,d,grants,progress)
         finished_at=_save_report_snapshot(job_id,row,result)
         with _analysis_jobs_lock:
             _analysis_jobs[job_id].update(status="complete",progress=100,stage="complete",
@@ -656,21 +731,24 @@ def _run_analysis_job(job_id,fid,uid,row,d):
 
 @app.get("/api/analysis-jobs/{job_id}")
 def analysis_job(job_id: str,request: Request):
-    uid=current_user(request, "analysis.read")
+    uid=current_user(request)
     with _analysis_jobs_lock:
         job=_analysis_jobs.get(job_id)
         if not job or job.get("owner")!=uid: raise HTTPException(404,"分析任务不存在或无权访问")
-        return {k:v for k,v in job.items() if k!="owner"}
+        grants = request.state.account["permissions"]
+        return {k: _visible_result(v, grants) if k in ("result", "partial_result") else v
+                for k,v in job.items() if k!="owner"}
 
 def _save_report_snapshot(job_id, row, result):
     """Persist completed results without per-component trials or duplicate spectra."""
     snapshot=dict(result)
     snapshot["channel_bandpower"]=[
         {"channel":item["channel"],"bands":item["bands"],"unit":item["unit"]}
-        for item in result["channel_bandpower"]
+        for item in result.get("channel_bandpower", []) if "bands" in item
     ]
     event=dict(result["event_related"])
-    event["ica"]={k:v for k,v in event["ica"].items() if k!="components"}
+    if "ica" in event:
+        event["ica"]={k:v for k,v in event["ica"].items() if k!="components"}
     event.pop("rejected_events",None)
     snapshot["event_related"]=event
     finished_at=time.time()
@@ -688,7 +766,7 @@ def _save_report_snapshot(job_id, row, result):
 
 @app.get("/api/reports")
 def reports(request: Request):
-    uid=current_user(request, "report.read")
+    uid=current_user(request)
     with closing(storage.connect()) as db:
         rows=db.execute("""SELECT job_id,file_id,name,derived_version,finished_at
             FROM report_snapshots WHERE owner=? ORDER BY finished_at DESC""",(uid,))
@@ -696,7 +774,7 @@ def reports(request: Request):
 
 @app.get("/api/reports/{job_id}/pdf")
 def download_report(job_id: str, request: Request):
-    uid=current_user(request, "report.download")
+    uid=current_user(request)
     with closing(storage.connect()) as db:
         record=db.execute("""SELECT job_id,file_id,name,derived_version,finished_at,result
             FROM report_snapshots WHERE job_id=? AND owner=?""",(job_id,uid)).fetchone()
@@ -706,7 +784,7 @@ def download_report(job_id: str, request: Request):
         from .report_pdf import render_pdf
         row=dict(record)
         result=json.loads(row.pop("result"))
-        pdf=render_pdf(row,result)
+        pdf=render_pdf(row,_visible_result(result, request.state.account["permissions"]))
         if not pdf.startswith(b"%PDF-") or not pdf.rstrip().endswith(b"%%EOF"):
             raise ValueError("Invalid PDF output")
     except Exception as exc:
@@ -716,3 +794,6 @@ def download_report(job_id: str, request: Request):
         "Content-Disposition":f'attachment; filename="EEG-{row["file_id"]}-{row["job_id"]}.pdf"',
         "Cache-Control":"private, no-store",
     })
+
+
+check_routes(app)

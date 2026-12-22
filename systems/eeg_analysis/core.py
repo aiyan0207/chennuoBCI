@@ -234,7 +234,7 @@ def bandpower(spectrum, bands=None):
 def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=None,
                              detect_flat_channels=True, reference="average", reference_channels=None,
                              low_hz=.5, high_hz=45, notch_hz=None,
-                             ica_exclude=None,
+                             ica_exclude=None, use_ica=True, compute_erp=True,
                              epoch_tmin=-.2, epoch_tmax=.8, baseline_tmin=-.2,
                              baseline_tmax=0.0, reject_peak_to_peak=150.0,
                              event_labels=None, progress=None):
@@ -242,20 +242,28 @@ def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=Non
     and event-locked baseline-corrected epoch rejection/averaging.
 
     Amplitude rejection is expressed in the recording's stored signal unit. ICA is
-    fitted on a 1 Hz high-pass copy and applied to the configured-filtered signal.
+    fitted on a copy high-passed at >=1 Hz and applied to the filtered signal.
+    Optional steps are recorded in preprocessing metadata. Disabling ERP skips
+    averaging and rejection, preserving the selected ICA trials if ICA is enabled.
     """
     import mne
     if layout not in {"recorded","standard_1020","standard_1005","biosemi64","none"}:
         raise EEGError("未知电极布局选项")
     if reference not in {"average","recorded","linked_mastoids"}:
         raise EEGError("未知重参考方式")
-    if epoch_tmin>=epoch_tmax: raise EEGError("事件分段开始时间必须早于结束时间")
-    if baseline_tmin<epoch_tmin or baseline_tmax>epoch_tmax or baseline_tmin>=baseline_tmax:
-        raise EEGError("基线区间必须为有效分段内的时间范围")
-    if not np.isfinite(reject_peak_to_peak) or reject_peak_to_peak<=0:
-        raise EEGError("坏段峰峰值阈值必须是正数")
+    if not isinstance(use_ica, bool) or not isinstance(compute_erp, bool):
+        raise EEGError("ICA 与 ERP 开关必须是布尔值")
+    if not use_ica and ica_exclude:
+        raise EEGError("未启用 ICA，无法排除独立成分")
+    if (compute_erp or use_ica) and epoch_tmin>=epoch_tmax:
+        raise EEGError("事件分段开始时间必须早于结束时间")
+    if compute_erp:
+        if baseline_tmin<epoch_tmin or baseline_tmax>epoch_tmax or baseline_tmin>=baseline_tmax:
+            raise EEGError("基线区间必须为有效分段内的时间范围")
+        if not np.isfinite(reject_peak_to_peak) or reject_peak_to_peak<=0:
+            raise EEGError("坏段峰峰值阈值必须是正数")
     if len({str(unit).strip().lower() for unit in rec.units})!=1:
-        raise EEGError("当前坏段阈值要求所有 EEG 通道使用相同单位")
+        raise EEGError("预处理要求所有 EEG 通道使用相同单位")
 
     if progress: progress(20,"electrodes","正在加载或应用所选电极坐标。")
     info=mne.create_info(ch_names=rec.channels,sfreq=rec.sampling_rate,ch_types=["eeg"]*len(rec.channels),verbose="ERROR")
@@ -317,6 +325,61 @@ def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=Non
         filtered.simulated,filtered.recorded_at,filtered.montage,filtered.annotation_labels,
         filtered.channel_positions,filtered.embedded_events)
 
+    preprocessing={"layout":layout,"positioned_channels":sorted(positioned_names),
+        "unpositioned_channels":sorted(set(rec.channels)-positioned_names),"detected_flat_channels":flat if detect_flat_channels else [],
+        "marked_bad_channels":bad,"interpolated_channels":interpolated,"reference":reference,
+        "reference_channels":reference_channels or [],"use_ica":use_ica,"compute_erp":compute_erp}
+    result={"preprocessing":preprocessing}
+    if use_ica or compute_erp:
+        chosen=set(str(label).strip() for label in (event_labels or []) if str(label).strip())
+        events_used=[event for event in events if not chosen or str(event.get("label","")) in chosen]
+    if use_ica:
+        processed, result["ica"], preprocessing["ica"] = _apply_ica(
+            processed, bad, low_hz, high_hz, ica_exclude, events_used, epoch_tmin, epoch_tmax, progress)
+    if not compute_erp:
+        result["status"]="skipped"
+        return processed,result
+
+    if progress: progress(72,"epoching","预处理完成，正在按事件切分并检测坏段。")
+    times=np.arange(int(round(epoch_tmin*processed.sampling_rate)),int(round(epoch_tmax*processed.sampling_rate))+1)/processed.sampling_rate
+    baseline=(times>=baseline_tmin)&(times<=baseline_tmax)
+    if not baseline.any(): raise EEGError("所选基线范围内没有采样点")
+    grouped={};rejected={};reason_counts={"boundary":0,"peak_to_peak":0};rejected_events=[]
+    for event in events_used:
+        label=str(event.get("label","")).strip() or "unlabelled"
+        if label not in grouped: grouped[label]=[];rejected[label]=0
+        center=int(event.get("sample_index",round(float(event["onset_seconds"])*processed.sampling_rate)))
+        lo=center+int(round(epoch_tmin*processed.sampling_rate));hi=center+int(round(epoch_tmax*processed.sampling_rate))+1
+        if lo<0 or hi>processed.data.shape[1]:
+            rejected[label]+=1;reason_counts["boundary"]+=1;rejected_events.append({"label":label,"onset_seconds":float(event["onset_seconds"]),"reason":"boundary"});continue
+        epoch=processed.data[:,lo:hi].copy()
+        if epoch.shape[1]!=len(times):
+            rejected[label]+=1;reason_counts["boundary"]+=1;rejected_events.append({"label":label,"onset_seconds":float(event["onset_seconds"]),"reason":"boundary"});continue
+        if np.any(np.ptp(epoch,axis=1)>reject_peak_to_peak):
+            rejected[label]+=1;reason_counts["peak_to_peak"]+=1;rejected_events.append({"label":label,"onset_seconds":float(event["onset_seconds"]),"reason":"peak_to_peak"});continue
+        epoch-=np.mean(epoch[:,baseline],axis=1,keepdims=True)
+        grouped[label].append(epoch)
+    result.update({"status":"complete" if grouped else ("no_matching_events" if events else "no_events"),
+            "method":"event-locked ERP average","epoch_seconds":[epoch_tmin,epoch_tmax],
+            "baseline_seconds":[baseline_tmin,baseline_tmax],"rejection_peak_to_peak":reject_peak_to_peak,
+            "rejection_unit":processed.units[0],"selected_event_labels":sorted(chosen),"rejected_events":rejected_events,
+            "time_seconds":times.tolist(),"channels":processed.channels,"events_used":len(events_used),
+            "rejected_by_reason":reason_counts,"groups":{}})
+    for label,epochs in grouped.items():
+        result["groups"][label]={"accepted_epochs":len(epochs),"rejected_epochs":rejected[label],
+            "channels":{name:np.mean(np.stack(epochs)[:,index,:],axis=0).tolist() for index,name in enumerate(processed.channels)} if epochs else {}}
+    if not events:
+        result["message"]="未找到已关联的事件时间；请先关联事件后重新分析。"
+    elif not grouped or all(len(group)==0 for group in grouped.values()):
+        result["status"]="no_usable_epochs";result["message"]="当前事件标签没有通过坏段阈值的有效分段。"
+    else:
+        result["message"]="事件分段、基线校正与峰峰值坏段拒绝已完成。"
+    if progress: progress(88,"erp","事件分段、基线校正和坏段拒绝已完成。")
+    return processed,result
+
+
+def _apply_ica(processed, bad, low_hz, high_hz, ica_exclude, events_used, epoch_tmin, epoch_tmax, progress):
+    import mne
     if progress: progress(62,"ica","重参考完成，正在拟合 ICA 并应用人工排除成分。")
     good_channels=[name for name in processed.channels if name not in bad]
     if len(good_channels)<3: raise EEGError("ICA 至少需要 3 个未标记坏导的 EEG 通道")
@@ -331,7 +394,7 @@ def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=Non
     # A cumulative-variance threshold can collapse ICA to one component when a
     # single channel dominates variance. Let MNE use the non-zero data rank.
     ica_method="infomax";ica_model=mne.preprocessing.ICA(n_components=None,method=ica_method,
-    fit_params={"extended":True},max_iter=512,rng=97)
+                                     fit_params={"extended":True},max_iter=512,rng=97)
     ica_model.fit(ica_fit_raw,picks=good_channels,verbose="ERROR")
     component_maps=ica_model.get_components();sources=ica_model.get_sources(ica_fit_raw).get_data()
     component_variance=np.var(sources,axis=1);variance_total=float(component_variance.sum()) or 1.0
@@ -354,8 +417,6 @@ def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=Non
         # Analysis remains usable when the montage cannot produce a valid map;
         # the UI will explain that standardized sensor locations are unavailable.
         topomap_positions={}
-    chosen=set(str(label).strip() for label in (event_labels or []) if str(label).strip())
-    events_used=[event for event in events if not chosen or str(event.get("label","")) in chosen]
     activity_indices=[]
     for event in events_used:
         center=int(event.get("sample_index",round(float(event["onset_seconds"])*processed.sampling_rate)))
@@ -382,45 +443,6 @@ def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=Non
     cleaned=_derive(processed,clean_data,"ica",{"method":ica_method,"fit_highpass_hz":ica_highpass,
         "fit_channels":map_channels,"excluded_components":excluded,"n_components":len(components),"iterations":int(ica_model.n_iter_)})
 
-    if progress: progress(72,"epoching","ICA 完成，正在按事件切分并检测坏段。")
-    processed=cleaned
-    times=np.arange(int(round(epoch_tmin*processed.sampling_rate)),int(round(epoch_tmax*processed.sampling_rate))+1)/processed.sampling_rate
-    baseline=(times>=baseline_tmin)&(times<=baseline_tmax)
-    if not baseline.any(): raise EEGError("所选基线范围内没有采样点")
-    grouped={};rejected={};reason_counts={"boundary":0,"peak_to_peak":0};rejected_events=[]
-    for event in events_used:
-        label=str(event.get("label","")).strip() or "unlabelled"
-        if label not in grouped: grouped[label]=[];rejected[label]=0
-        center=int(event.get("sample_index",round(float(event["onset_seconds"])*processed.sampling_rate)))
-        lo=center+int(round(epoch_tmin*processed.sampling_rate));hi=center+int(round(epoch_tmax*processed.sampling_rate))+1
-        if lo<0 or hi>processed.data.shape[1]:
-            rejected[label]+=1;reason_counts["boundary"]+=1;rejected_events.append({"label":label,"onset_seconds":float(event["onset_seconds"]),"reason":"boundary"});continue
-        epoch=processed.data[:,lo:hi].copy()
-        if epoch.shape[1]!=len(times):
-            rejected[label]+=1;reason_counts["boundary"]+=1;rejected_events.append({"label":label,"onset_seconds":float(event["onset_seconds"]),"reason":"boundary"});continue
-        if np.any(np.ptp(epoch,axis=1)>reject_peak_to_peak):
-            rejected[label]+=1;reason_counts["peak_to_peak"]+=1;rejected_events.append({"label":label,"onset_seconds":float(event["onset_seconds"]),"reason":"peak_to_peak"});continue
-        epoch-=np.mean(epoch[:,baseline],axis=1,keepdims=True)
-        grouped[label].append(epoch)
-    result={"status":"complete" if grouped else ("no_matching_events" if events else "no_events"),"ica":ica_report,
-            "method":"event-locked ERP average","epoch_seconds":[epoch_tmin,epoch_tmax],
-            "baseline_seconds":[baseline_tmin,baseline_tmax],"rejection_peak_to_peak":reject_peak_to_peak,
-            "rejection_unit":processed.units[0],"selected_event_labels":sorted(chosen),"rejected_events":rejected_events,
-            "time_seconds":times.tolist(),"channels":processed.channels,"events_used":len(events_used),
-            "rejected_by_reason":reason_counts,"groups":{}}
-    for label,epochs in grouped.items():
-        result["groups"][label]={"accepted_epochs":len(epochs),"rejected_epochs":rejected[label],
-            "channels":{name:np.mean(np.stack(epochs)[:,index,:],axis=0).tolist() for index,name in enumerate(processed.channels)} if epochs else {}}
-    if not events:
-        result["message"]="未找到已关联的事件时间；请先关联事件后重新分析。"
-    elif not grouped or all(len(group)==0 for group in grouped.values()):
-        result["status"]="no_usable_epochs";result["message"]="当前事件标签没有通过坏段阈值的有效分段。"
-    else:
-        result["message"]="事件分段、基线校正与峰峰值坏段拒绝已完成。"
-    result["preprocessing"]={"layout":layout,"positioned_channels":sorted(positioned_names),
-        "unpositioned_channels":sorted(set(rec.channels)-positioned_names),"detected_flat_channels":flat if detect_flat_channels else [],
-        "marked_bad_channels":bad,"interpolated_channels":interpolated,"reference":reference,
-        "reference_channels":reference_channels or [],"ica":{"method":ica_method,"fit_highpass_hz":ica_highpass,
-            "components":len(components),"excluded_components":excluded,"iterations":int(ica_model.n_iter_)}}
-    if progress: progress(88,"erp","事件分段、基线校正和坏段拒绝已完成。")
-    return processed,result
+    summary={"method":ica_method,"fit_highpass_hz":ica_highpass,"components":len(components),
+             "excluded_components":excluded,"iterations":int(ica_model.n_iter_)}
+    return cleaned,ica_report,summary

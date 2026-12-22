@@ -18,7 +18,7 @@ from . import server as storage
 from . import purchases
 
 
-USER_FIELDS = ("id, username, role, plan, plan_expires_at, permission_id, status, "
+USER_FIELDS = ("id, username, role, plan, plan_expires_at, status, "
                "starts_at, expires_at, created_at, last_login_at, revision")
 
 
@@ -44,7 +44,7 @@ def _account_view(db, row):
     current = purchases.apply_purchase(db, dict(row))
     plan_id = storage.effective_plan(current)
     return {**dict(row), "effective_plan": plan_id,
-            "account_state": storage.account_state(row), "role_name": storage.role_name(db, current),
+            "account_state": storage.account_state(row),
             "purchase": current.get("purchase"), "permissions": storage.user_permissions(db, current, plan_id=plan_id)}
 
 
@@ -60,7 +60,7 @@ def _audit(db, actor, target_id, name, action, reason, before, after):
 
 def _record(db, actor, target, action, reason, *, password_reset=False):
     def snapshot(row):
-        return {k: row[k] for k in ("username", "role", "plan", "plan_expires_at", "permission_id",
+        return {k: row[k] for k in ("username", "role", "plan", "plan_expires_at",
                                     "status", "starts_at", "expires_at", "revision")}
 
     updated = target if action == "delete-user" else _user(db, target["id"])
@@ -88,7 +88,7 @@ class Plan(Operation):
     plan_expires_at: float | None = Field(allow_inf_nan=False, gt=0, lt=253402300800)
 
     def validate_plan(self, db):
-        if not db.execute("SELECT 1 FROM software_plans WHERE id=?", (self.plan,)).fetchone():
+        if not db.execute("SELECT 1 FROM software_plans WHERE active=1 AND id=?", (self.plan,)).fetchone():
             raise HTTPException(409, "软件版本等级不存在，请刷新后重新选择")
         expires = self.plan_expires_at
         if expires is not None and (self.plan == "basic" or expires <= time.time()):
@@ -104,7 +104,6 @@ Password = Annotated[str, StringConstraints(min_length=8, max_length=256)]
 
 class UserFields(Plan):
     username: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=128)]
-    permission_id: int | None = Field(gt=0, le=2**63-1)
     starts_at: float | None = Field(default=None, allow_inf_nan=False, ge=0, lt=253402300800)
     expires_at: float | None = Field(default=None, allow_inf_nan=False, gt=0, lt=253402300800)
 
@@ -118,6 +117,8 @@ class EditUser(UserFields, Change):
 
 
 class CreatePermission(Operation):
+    code: str | None = Field(default=None, pattern="^[A-Za-z0-9_-]{1,40}$")
+    active: bool | None = None
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
     grants: list[str] = Field(max_length=len(storage.PERMISSION_LABELS))
 
@@ -140,10 +141,6 @@ def _validate_user(db, body, target=None):
     # Allow retaining an already expired plan when changing unrelated details.
     if not target or (target["plan"], target["plan_expires_at"]) != (body.plan, body.plan_expires_at):
         body.validate_plan(db)
-    if body.permission_id is None:
-        body.permission_id = storage.default_role_id(db)
-    if not db.execute("SELECT 1 FROM permission_groups WHERE id=?", (body.permission_id,)).fetchone():
-        raise HTTPException(409, "业务角色不存在，请刷新后重新选择")
     # Clients predating account validity must not clear a time restriction on edit.
     if target:
         for field in ("starts_at", "expires_at"):
@@ -163,7 +160,7 @@ def _change(request, user_id, action, body):
         db.execute("BEGIN IMMEDIATE")
         target = _user(db, user_id)
         if target["id"] == actor["id"] or target["role"] != "user":
-            raise HTTPException(403, "只能管理普通用户")
+            raise HTTPException(403, "只能管理客户")
         if target["revision"] != body.revision:
             raise HTTPException(409, "账号信息已变更，请刷新后重试")
         if action == "plan":
@@ -176,12 +173,12 @@ def _change(request, user_id, action, body):
             invalidate = bool(credentials) or body.username != target["username"] or window_changed
             if credentials:
                 db.execute("UPDATE users SET salt=?, password_hash=? WHERE id=?", (*credentials, user_id))
-            db.execute("""UPDATE users SET username=?, plan=?, plan_expires_at=?, permission_id=?,
+            db.execute("""UPDATE users SET username=?, plan=?, plan_expires_at=?,
                        starts_at=?, expires_at=?, session_version=session_version+?, revision=revision+1 WHERE id=?""",
-                       (body.username, body.plan, body.plan_expires_at, body.permission_id,
+                       (body.username, body.plan, body.plan_expires_at,
                         body.starts_at, body.expires_at, int(invalidate), user_id))
         elif action == "delete-user":
-            db.execute("""UPDATE users SET status='deleted', permission_id=NULL, salt='', password_hash='',
+            db.execute("""UPDATE users SET status='deleted', salt='', password_hash='',
                        session_version=session_version+1, revision=revision+1 WHERE id=?""", (user_id,))
         elif action == "status":
             if target["status"] == body.status:
@@ -194,56 +191,14 @@ def _change(request, user_id, action, body):
         return _record(db, actor, target, action, body.reason, password_reset=bool(credentials))
 
 
-GROUP_SELECT = """SELECT id, name, grants, revision, builtin, builtin_key,
-    (SELECT count(*) FROM users WHERE permission_id=permission_groups.id) AS user_count
-    FROM permission_groups"""
+def _version(row):
+    selected = set(json.loads(row["grants"]))
+    return {**dict(row), "builtin": bool(row["builtin"]), "active": bool(row["active"]),
+            "grants": [k for k in storage.PERMISSION_LABELS if k in selected]}
 
 
-def _group(row):
-    return {**dict(row), "builtin": bool(row["builtin"]), "grants": json.loads(row["grants"])}
-
-
-def _change_group(request, group_id, action, body):
-    if isinstance(body, CreatePermission):
-        try:
-            storage.validate_grants(body.grants)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from exc
-    with closing(storage.connect()) as db, db:
-        db.execute("BEGIN IMMEDIATE")
-        before = {}
-        if group_id is not None:
-            existing = db.execute(GROUP_SELECT + " WHERE id=?", (group_id,)).fetchone()
-            if not existing:
-                raise HTTPException(404, "业务角色不存在")
-            before = _group(existing)
-            if before["builtin"]:
-                raise HTTPException(403, "内置业务角色不可修改或删除")
-            if before["revision"] != body.revision:
-                raise HTTPException(409, "业务角色已变更，请刷新后重试")
-        if action == "delete-permission":
-            if purchases.group_in_use(db, group_id):
-                raise HTTPException(409, "该业务角色仍关联上架套餐或未结束的购买记录")
-            if before["user_count"]:
-                raise HTTPException(409, "业务角色仍有用户使用，请先调整这些用户的角色")
-            db.execute("DELETE FROM permission_groups WHERE id=?", (group_id,))
-            after = {}
-        else:
-            values = (body.name, json.dumps(body.grants))
-            try:
-                if group_id is None:
-                    group_id = db.execute("INSERT INTO permission_groups(name,grants) VALUES (?,?)", values).lastrowid
-                else:
-                    db.execute("UPDATE permission_groups SET name=?, grants=?, revision=revision+1 WHERE id=?",
-                               (*values, group_id))
-            except sqlite3.IntegrityError as exc:
-                raise HTTPException(409, "业务角色名称已被占用") from exc
-            after = _group(db.execute(GROUP_SELECT + " WHERE id=?", (group_id,)).fetchone())
-        _audit(db, request.state.account, group_id, (after or before)["name"], action, body.reason, before, after)
-        return after or {"id": group_id}
-
-
-PLAN_SELECT = """SELECT id, name, grants, revision, builtin,
+PLAN_SELECT = """SELECT id, name, code, active, revision, builtin,
+    (SELECT json_group_array(permission_code) FROM plan_permissions WHERE plan_id=software_plans.id) AS grants,
     (SELECT count(*) FROM users WHERE plan=software_plans.id) AS user_count,
     (SELECT count(*) FROM packages WHERE plan=software_plans.id) AS package_count,
     (SELECT count(*) FROM purchase_orders WHERE plan=software_plans.id) AS order_count
@@ -272,7 +227,7 @@ def _change_plan(request, plan_id, action, body):
             existing = db.execute(PLAN_SELECT + " WHERE id=?", (plan_id,)).fetchone()
             if not existing:
                 raise HTTPException(404, "软件版本等级不存在")
-            before = _group(existing)
+            before = _version(existing)
             if before["revision"] != body.revision:
                 raise HTTPException(409, "软件版本等级已变更，请刷新后重试")
         if action == "delete-plan":
@@ -283,18 +238,27 @@ def _change_plan(request, plan_id, action, body):
             db.execute("DELETE FROM software_plans WHERE id=?", (plan_id,))
             after = {}
         else:
-            grants = json.dumps(_plan_grants(body.grants))
+            grants = _plan_grants(body.grants)
+            active = body.active if body.active is not None else before.get("active", True)
+            if not active and (plan_id == "basic" or before.get("user_count") or before.get("package_count")
+                               or db.execute("SELECT 1 FROM purchase_orders WHERE plan=? AND refunded_at IS NULL AND expires_at>?", (plan_id,time.time())).fetchone()):
+                raise HTTPException(409, "默认版本或仍关联账号、套餐及有效订单的版本不能停用")
             try:
                 if plan_id is None:
                     plan_id = "plan_" + uuid.uuid4().hex
-                    db.execute("INSERT INTO software_plans(id,name,grants) VALUES(?,?,?)",
-                               (plan_id, body.name, grants))
+                    db.execute("INSERT INTO software_plans(id,name,code,active) VALUES(?,?,?,?)",
+                               (plan_id, body.name, body.code or plan_id[:20].upper(), active))
                 else:
-                    db.execute("UPDATE software_plans SET name=?, grants=?, revision=revision+1 WHERE id=?",
-                               (body.name, grants, plan_id))
+                    if body.code and body.code != before["code"]:
+                        raise HTTPException(422, "版本编码不可修改")
+                    db.execute("UPDATE software_plans SET name=?,active=?,revision=revision+1 WHERE id=?",
+                               (body.name, active, plan_id))
+                    db.execute("DELETE FROM plan_permissions WHERE plan_id=?", (plan_id,))
+                db.executemany("INSERT INTO plan_permissions(plan_id,permission_code) VALUES(?,?)",
+                               [(plan_id, code) for code in grants])
             except sqlite3.IntegrityError as exc:
-                raise HTTPException(409, "软件版本等级名称已被占用") from exc
-            after = _group(db.execute(PLAN_SELECT + " WHERE id=?", (plan_id,)).fetchone())
+                raise HTTPException(409, "版本名称或编码已被占用") from exc
+            after = _version(db.execute(PLAN_SELECT + " WHERE id=?", (plan_id,)).fetchone())
         _audit(db, request.state.account, plan_id, (after or before)["name"], action, body.reason, before, after)
         return after or {"id": plan_id}
 
@@ -324,7 +288,6 @@ def register_admin(app, current_user):
 
     @router.get("/users")
     def users(q: str = Query("", max_length=128), plan: str = "", status: str = "",
-              permission_id: int | None = Query(None, ge=0, le=2**63-1),
               page: int = Query(1, ge=1, le=10**9), page_size: int = Query(15, ge=1, le=100)):
         query = q.strip()
         where = ["status!='deleted'", "(instr(lower(username), lower(?)) > 0 OR CAST(id AS TEXT)=?)"]
@@ -332,13 +295,6 @@ def register_admin(app, current_user):
         now = time.time()
         active = """FROM purchase_orders o WHERE o.user_id=users.id AND o.refunded_at IS NULL
                     AND o.starts_at<=? AND o.expires_at>? LIMIT 1"""
-        current_group = f"COALESCE((SELECT o.permission_id {active}),users.permission_id)"
-        if permission_id == 0:
-            where.append(current_group + " IS NULL")
-            params.extend([now, now])
-        elif permission_id is not None:
-            where.append(current_group + "=?")
-            params.extend([now, now, permission_id])
         if plan:
             where.append(f"""COALESCE((SELECT o.plan {active}),
                           CASE WHEN plan_expires_at IS NULL OR plan_expires_at>?
@@ -371,9 +327,9 @@ def register_admin(app, current_user):
             db.execute("BEGIN IMMEDIATE")
             _validate_user(db, body)
             uid = db.execute("""INSERT INTO users
-                (username,salt,password_hash,created_at,plan,plan_expires_at,permission_id,starts_at,expires_at)
-                VALUES (?,?,?,?,?,?,?,?,?)""",
-                (body.username, *credentials, time.time(), body.plan, body.plan_expires_at, body.permission_id,
+                (username,salt,password_hash,created_at,plan,plan_expires_at,starts_at,expires_at)
+                VALUES (?,?,?,?,?,?,?,?)""",
+                (body.username, *credentials, time.time(), body.plan, body.plan_expires_at,
                  body.starts_at, body.expires_at)).lastrowid
             return _record(db, request.state.account, _user(db, uid), "create-user", body.reason)
 
@@ -385,29 +341,10 @@ def register_admin(app, current_user):
     def delete_user(request: Request, user_id: int, body: Change):
         return _change(request, user_id, "delete-user", body)
 
-    @router.get("/roles")
     @router.get("/permissions")
     def permissions():
         with closing(storage.connect()) as db:
-            return {"catalog": storage.PERMISSION_LABELS, "dependencies": storage.PERMISSION_DEPENDENCIES,
-                    "items": [{**_group(row), "linked_package": purchases.group_in_use(db, row["id"])}
-                              for row in db.execute(GROUP_SELECT + " ORDER BY id DESC")]}
-
-    @router.post("/roles", status_code=201)
-    @router.post("/permissions", status_code=201)
-    def create_permission(request: Request, body: CreatePermission):
-        return _change_group(request, None, "create-permission", body)
-
-    @router.patch("/roles/{group_id}")
-    @router.patch("/permissions/{group_id}")
-    def edit_permission(request: Request, group_id: int, body: EditPermission):
-        return _change_group(request, group_id, "edit-permission", body)
-
-    @router.delete("/roles/{group_id}")
-    @router.delete("/permissions/{group_id}")
-    def delete_permission(request: Request, group_id: int, body: Change):
-        return _change_group(request, group_id, "delete-permission", body)
-
+            return storage.permission_catalog(db)
     @router.patch("/users/{user_id}/plan")
     def plan(request: Request, user_id: int, body: ChangePlan):
         return _change(request, user_id, "plan", body)
@@ -423,7 +360,7 @@ def register_admin(app, current_user):
     @router.get("/plans")
     def plans():
         with closing(storage.connect()) as db:
-            return [_group(row) for row in db.execute(PLAN_SELECT + " ORDER BY builtin DESC, rowid")]
+            return [_version(row) for row in db.execute(PLAN_SELECT + " ORDER BY builtin DESC, rowid")]
 
     @router.post("/plans", status_code=201)
     def create_plan(request: Request, body: CreatePermission):
@@ -462,7 +399,7 @@ def bootstrap(user_id):
             raise SystemExit("已有管理员，无法再次初始化")
         target = db.execute(f"SELECT {USER_FIELDS} FROM users WHERE id=?", (user_id,)).fetchone()
         if not target or storage.account_state(target) != "active" or target["role"] != "user":
-            raise SystemExit("请指定已启用的普通用户编号")
+            raise SystemExit("请指定已启用的客户编号")
         db.execute("""UPDATE users SET role='admin', starts_at=NULL, expires_at=NULL, session_version=session_version+1,
                    revision=revision+1 WHERE id=?""", (user_id,))
         _record(db, None, target, "bootstrap", "初始化首位管理员")

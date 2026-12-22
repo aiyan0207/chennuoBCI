@@ -1,5 +1,5 @@
 const routes = [
-  { name: "admin", pattern: /^#\/admin(?:\/(users|roles|permissions|plans|packages|orders|audit))?$/ },
+  { name: "admin", pattern: /^#\/admin(?:\/(users|permissions|plans|packages|orders|audit))?$/ },
   { name: "overview", pattern: /^#\/(?:home)?$/ },
   { name: "recordings", pattern: /^#\/recordings$/ },
   { name: "quality", pattern: /^#\/quality$/ },

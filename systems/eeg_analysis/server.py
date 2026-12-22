@@ -8,7 +8,7 @@ DATA=Path(os.environ.get("EEG_DATA_DIR",ROOT/"data")).resolve()
 DB=DATA/"eeg.sqlite3"
 SECRET=os.environ.get("EEG_SESSION_SECRET", "").encode() or secrets.token_bytes(32)
 
-PERMISSION_LABELS = {
+LEGACY_LABELS = {
     "project.read": "项目总览", "project.create": "新建项目",
     "recording.read": "脑电数据及详情", "recording.upload": "上传脑电文件",
     "event.manage": "导入和关联事件", "quality.read": "质量评估",
@@ -16,11 +16,25 @@ PERMISSION_LABELS = {
     "analysis.run": "运行分析及 ICA 重算", "analysis.export": "导出 JSON 和 CSV",
     "report.read": "报告列表", "report.download": "下载 PDF",
 }
-PERMISSION_DEPENDENCIES = {
+LEGACY_DEPENDENCIES = {
     "project.create": ["project.read"], "recording.upload": ["recording.read"],
     "event.manage": ["recording.read"], "analysis.read": ["processing.read"],
     "analysis.run": ["analysis.read"], "analysis.export": ["analysis.read"],
     "report.download": ["report.read"],
+}
+
+PERMISSION_LABELS = {
+    **LEGACY_LABELS, "analysis.run": "运行分析",
+    "processing.filter": "滤波", "processing.reference": "重参考",
+    "processing.ica": "ICA 分析和成分重算", "analysis.erp": "事件相关电位",
+    "analysis.psd": "功率谱密度", "analysis.bandpower": "频带功率",
+}
+PERMISSION_DEPENDENCIES = {
+    **LEGACY_DEPENDENCIES, "analysis.run": ["analysis.read", "processing.filter"],
+    "processing.filter": ["processing.read"],
+    "processing.reference": ["analysis.run"], "processing.ica": ["analysis.run"],
+    "analysis.erp": ["analysis.read"], "analysis.psd": ["analysis.read"],
+    "analysis.bandpower": ["analysis.read"],
 }
 
 def account_state(row):
@@ -32,15 +46,6 @@ def account_state(row):
     if row["expires_at"] is not None and row["expires_at"] <= now:
         return "expired"
     return "active"
-
-
-def default_role_id(db):
-    return db.execute("SELECT id FROM permission_groups WHERE builtin_key='default'").fetchone()[0]
-
-
-def role_name(db, row):
-    role = db.execute("SELECT name FROM permission_groups WHERE id=?", (row["permission_id"],)).fetchone()
-    return role[0] if role else "未分配"
 
 
 def _migrate_roles(db):
@@ -59,9 +64,9 @@ def _migrate_roles(db):
                           (candidate, json.dumps(grants), int(key is not None), key)).lastrowid
 
     # Capture legacy access once. Never broaden a formerly capped custom group.
-    ordinary = [code for code in PERMISSION_LABELS if code not in {"analysis.run", "analysis.export"}]
+    ordinary = [code for code in LEGACY_LABELS if code not in {"analysis.run", "analysis.export"}]
     default = add_role("普通用户", ordinary, "default")
-    researcher = add_role("科研人员", list(PERMISSION_LABELS), "researcher")
+    researcher = add_role("科研人员", list(LEGACY_LABELS), "researcher")
     copies = {}
     for row in db.execute("SELECT * FROM users WHERE status!='deleted'").fetchall():
         rid = row["permission_id"]
@@ -91,13 +96,27 @@ def validate_grants(grants):
 def user_permissions(db, row, *, plan_id=None):
     if account_state(row) != "active":
         return []
-    group = db.execute("""SELECT g.grants, p.grants FROM permission_groups g
-                          JOIN software_plans p ON p.id=? WHERE g.id=?""",
-                       (plan_id or effective_plan(row), row["permission_id"])).fetchone()
-    if not group:
-        return []
-    grants = set(json.loads(group[0])).intersection(json.loads(group[1]))
+    if row["role"] == "admin":
+        return list(PERMISSION_LABELS)
+    grants = {r[0] for r in db.execute("""SELECT pp.permission_code FROM plan_permissions pp
+                JOIN software_plans p ON p.id=pp.plan_id AND p.active=1
+                JOIN system_permissions s ON s.code=pp.permission_code AND s.enabled=1
+                WHERE pp.plan_id=?""", (plan_id or effective_plan(row),))}
     return [code for code in PERMISSION_LABELS if code in grants]
+
+
+def permission_catalog(db):
+    by_code = {r["code"]: {**dict(r), "resources": [], "enabled": bool(r["enabled"])}
+               for r in db.execute("SELECT * FROM system_permissions ORDER BY rowid")}
+    endpoints = {}
+    for row in db.execute("""SELECT e.id,e.method,e.path,p.permission_code FROM api_endpoints e
+            JOIN permission_endpoints p ON p.endpoint_id=e.id ORDER BY e.id,p.permission_code"""):
+        code = row["permission_code"]
+        by_code[code]["resources"].append(row["method"] + " " + row["path"])
+        endpoints.setdefault(row["id"], {"method":row["method"], "path":row["path"], "codes":[]})["codes"].append(code)
+    items = list(by_code.values())
+    return {"catalog": {r["code"]: r["name"] for r in items},
+            "dependencies": PERMISSION_DEPENDENCIES, "items": items, "endpoints": list(endpoints.values())}
 
 
 def effective_plan(row):
@@ -114,7 +133,7 @@ def _migrate_software_plans(db):
     )""")
     # Keep v4 effective permissions unchanged until an administrator limits a plan.
     db.executemany("INSERT INTO software_plans(id,name,grants,builtin) VALUES(?,?,?,1)",
-                   [(key, name, json.dumps(list(PERMISSION_LABELS)))
+                   [(key, name, json.dumps(list(LEGACY_LABELS)))
                     for key, name in (("basic", "基础版"), ("pro", "专业版"))])
     migrate_package_plans(db)
     db.execute("CREATE INDEX users_plan ON users(plan)")
@@ -180,11 +199,15 @@ def connect():
                 _migrate_software_plans(c)
                 c.execute("PRAGMA user_version=5")
             c.commit()
-        # A v5 database can be missing the package table despite the version marker.
-        if c.execute("""SELECT count(*) FROM sqlite_master WHERE type='table'
-                        AND name IN ('packages','purchase_orders')""").fetchone()[0] != 2:
+        if c.execute("PRAGMA user_version").fetchone()[0] < 7:
+            from .permissions import migrate, migrate_endpoints
             c.execute("BEGIN IMMEDIATE")
-            ensure_tables(c)
+            version = c.execute("PRAGMA user_version").fetchone()[0]
+            if version < 6:
+                migrate(c, LEGACY_LABELS, LEGACY_DEPENDENCIES)
+            if version < 7:
+                migrate_endpoints(c, PERMISSION_LABELS)
+                c.execute("PRAGMA user_version=7")
             c.commit()
         c.execute("PRAGMA foreign_keys=ON")
         return c

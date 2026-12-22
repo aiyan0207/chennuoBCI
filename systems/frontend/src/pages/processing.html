@@ -2,7 +2,7 @@
   <div class="pagehead">
     <div>
       <h1>数据预处理</h1>
-      <div class="sub">完成电极定位、滤波、坏导插值、重参考和事件分段后，生成事件相关结果。原始文件保持只读。</div>
+      <div class="sub">根据当前版本配置可用的预处理与分析功能。原始文件保持只读。</div>
     </div>
   </div>
   <div class="processing-grid">
@@ -33,7 +33,7 @@
         </div>
       </details>
       <div class="processing-divider"></div>
-      <details class="processing-section" open>
+      <details data-permission="processing.filter" class="processing-section" open>
         <summary class="processing-step"><span>02</span>
           <div>
             <h2>滤波与重参考</h2>
@@ -52,12 +52,12 @@
               <option value="recorded">保留记录参考</option>
               <option value="linked_mastoids">连接乳突（明确指定通道）</option>
             </select></label>
-          <label><span class="processing-field-title">乳突参考通道</span><input id="referenceChannels" type="text"
+          <label data-permission="processing.reference"><span class="processing-field-title">乳突参考通道</span><input id="referenceChannels" type="text"
               value="A1,A2"><small>仅连接乳突模式使用，填写实际通道名。</small></label>
         </div>
       </details>
       <div class="processing-divider"></div>
-      <details class="processing-section" open>
+      <details data-permission="analysis.erp" class="processing-section" open>
         <summary class="processing-step"><span>03</span>
           <div>
             <h2>事件分段与坏段拒绝</h2>
@@ -80,11 +80,10 @@
               value="150" min="0.01" step="1"><small>任一通道超过阈值，该事件分段将被拒绝。</small></label>
         </div>
       </details>
-      <div class="callout warning processing-limit"><strong>ICA 处理说明</strong><br>分析时会拟合
+      <div data-permission="processing.ica" class="callout warning processing-limit"><strong>ICA 处理说明</strong><br>分析时会拟合
         ICA，并先生成成分头皮分布图；默认不自动删除成分。请结合波形和头皮分布人工勾选伪迹成分，再提交重算。ICA 拟合使用至少 1 Hz 高通副本；排除结果应用于当前滤波与参考后的派生信号。</div>
-      <div class="processing-actions"><button data-permission="analysis.run" id="runAnalysis" class="primary" onclick="analyze()">运行预处理、ICA 与
-          ERP</button><button data-permission="analysis.read" class="processing-results-hint" type="button" onclick="document.getElementById('processingResults').scrollIntoView({behavior:'smooth',block:'start'})"><span aria-hidden="true">↓</span> 点击下滑查看运行结果</button><span class="sub">生成派生结果，不覆盖原始记录</span></div>
-      <div id="planHint" class="callout warning" hidden>当前账号可预览信号。如需运行分析，请联系管理员检查软件版本等级和角色权限。</div>
+      <div class="processing-actions"><button data-permission="analysis.run" id="runAnalysis" class="primary" onclick="analyze()">运行分析</button><button data-permission="analysis.read" class="processing-results-hint" type="button" onclick="document.getElementById('processingResults').scrollIntoView({behavior:'smooth',block:'start'})"><span aria-hidden="true">↓</span> 点击下滑查看运行结果</button><span class="sub">生成派生结果，不覆盖原始记录</span></div>
+      <div id="planHint" class="callout warning" hidden>当前账号可预览信号。如需运行分析，请联系管理员检查软件版本等级的功能配置。</div>
       <div id="analysisProgress" class="analysis-progress hidden" role="status" aria-live="polite">
         <div class="row between"><strong id="analysisProgressTitle">准备分析</strong><span
             id="analysisProgressPercent">0%</span></div>
@@ -118,7 +117,7 @@
       </div>
     </div>
     <div id="rawEegChannels" class="raw-eeg-channels" aria-label="选择要显示的脑电通道"></div>
-    <div class="raw-eeg-montage"><label>导联显示<select id="rawEegMontage">
+    <div data-permission="processing.reference" class="raw-eeg-montage"><label>导联显示<select id="rawEegMontage">
           <option value="recorded">按记录通道</option>
           <option value="average">平均参考（显示预览）</option>
         </select></label><span id="rawEegMontageHelp" class="sub">这里只控制波形预览；分析使用上方预处理设置。</span></div>
@@ -128,17 +127,17 @@
           <option value="10" selected>10 秒</option>
           <option value="20">20 秒</option>
           <option value="30">30 秒</option>
-        </select></label><label>高通 <input id="rawEegHighpass" type="number" min="0.01" step="0.1" value="0.5">
-        Hz</label><label>低通 <input id="rawEegLowpass" type="number" min="0.01" step="1" value="45"> Hz</label><label>陷波
+        </select></label><label data-permission="processing.filter">高通 <input id="rawEegHighpass" type="number" min="0.01" step="0.1" value="0.5">
+        Hz</label><label data-permission="processing.filter">低通 <input id="rawEegLowpass" type="number" min="0.01" step="1" value="45"> Hz</label><label data-permission="processing.filter">陷波
         <select id="rawEegNotch">
           <option value="">关闭</option>
           <option value="50">50 Hz</option>
           <option value="60" selected>60 Hz</option>
         </select></label><button id="rawEegAnnotate" type="button">添加临时标注</button>
-      <div class="raw-eeg-mode" role="group" aria-label="信号显示模式"><button id="rawEegOriginal" type="button"
+      <div data-permission="processing.filter" class="raw-eeg-mode" role="group" aria-label="信号显示模式"><button id="rawEegOriginal" type="button"
           class="active">原始信号</button><button id="rawEegFiltered" type="button">滤波预览</button></div>
     </div>
-    <div class="raw-eeg-overlays"><label><input id="rawEegShowRejected" type="checkbox" checked> 显示坏段拒绝</label><span
+    <div class="raw-eeg-overlays"><label data-permission="analysis.erp"><input id="rawEegShowRejected" type="checkbox" checked> 显示坏段拒绝</label><span data-permission="analysis.erp"
         id="rawEegRejectedCount" class="muted"></span><label><input id="rawEegShowEvents" type="checkbox" checked>
         显示检测事件</label><span id="rawEegEventHint" class="muted">事件标记</span></div>
     <div class="raw-eeg-canvas-wrap"><canvas id="rawEegCanvas" class="raw-eeg-canvas" aria-label="多通道原始脑电波形"></canvas>
@@ -155,10 +154,10 @@
       <div>
         <h2>分析结果</h2>
         <div class="sub">当前记录：<strong id="processingResultFile">未选择</strong></div>
-        <div class="sub">运行后查看预处理记录、质量摘要、ERP、频谱和频带功率。</div>
+        <div class="sub">查看当前版本开放的预处理记录和分析结果。</div>
       </div>
       <div class="row result-toolbar"><button data-permission="analysis.export" onclick="downloadJSON()">下载分析结果 JSON</button><button
-          data-permission="analysis.export" onclick="downloadBandCSV()">下载频带功率 CSV</button><span id="resultVersion" class="status">尚无结果</span></div>
+          data-permission="analysis.export analysis.bandpower" onclick="downloadBandCSV()">下载频带功率 CSV</button><span id="resultVersion" class="status">尚无结果</span></div>
     </div>
     <div id="resultEmpty" class="card empty">分析完成或失败后，结果和可用的部分输出会显示在这里。</div>
     <div id="resultPanel" class="hidden">
@@ -172,7 +171,7 @@
         <div id="resultFailureDetails" class="result-failure-details"></div>
       </section>
       <div id="resultSummary" class="result-summary"></div>
-      <section class="card result-section result-quality">
+      <section data-permission="quality.read" class="card result-section result-quality">
         <div class="row between">
           <div>
             <h2>质量检查摘要</h2>
@@ -190,7 +189,7 @@
         </div>
         <div id="resultProvenance" class="result-provenance"></div>
       </section>
-      <section id="icaResultSection" class="card result-section ica-result-section">
+      <section data-permission="processing.ica" id="icaResultSection" class="card result-section ica-result-section">
         <div class="row between">
           <div>
             <h2>ICA 独立成分分布</h2>
@@ -222,7 +221,7 @@
         </div>
         <p class="sub">头皮图颜色表示空间权重；活动热图按当前成分活动的最大绝对值自动设置对称色标，各成分色标范围可能不同；下方蓝线为试次平均活动，使用独立纵轴范围。功率谱以 dB 显示，并在成分间共用纵轴范围。ICA 成分整体符号可能翻转；活动图最多显示 100 个试次。</p>
       </dialog>
-      <section class="card result-section">
+      <section data-permission="analysis.erp" class="card result-section">
         <div class="row between">
           <div>
             <h2>事件相关电位（ERP）</h2>
@@ -233,16 +232,16 @@
                 onchange="changeERPSelection()"></select></label></div>
         </div><canvas id="erpCanvas" class="plot result-plot" width="1200" height="360"></canvas>
       </section>
-      <section class="card result-section">
+      <section data-permission="analysis.psd" class="card result-section">
         <div class="row between">
           <div>
             <h2>功率谱密度</h2>
             <div id="spectrumMeta" class="sub"></div>
-          </div><label class="result-channel">分析通道（同步更新频带摘要）<select id="spectrumChannel"
+          </div><label class="result-channel">分析通道<select id="spectrumChannel"
               onchange="changeSpectrumChannel()"></select></label>
         </div><canvas id="specCanvas" class="plot result-plot" width="1200" height="340"></canvas>
       </section>
-      <section class="card result-section">
+      <section data-permission="analysis.bandpower" class="card result-section">
         <div class="row between">
           <div>
             <h2>频带功率</h2>
