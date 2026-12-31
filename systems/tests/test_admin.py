@@ -44,7 +44,7 @@ def test_migrate_existing_users(isolated):
             row = db.execute("SELECT * FROM users WHERE id=3").fetchone()
             assert row["role"] == "user" and row["plan"] == "pro"
             assert "analysis.run" in server.user_permissions(db, row)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 14
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 15
 
 
 def legacy_accounts(db, version):

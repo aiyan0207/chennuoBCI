@@ -104,7 +104,7 @@ def test_upgrade_preserves_aligned_legacy_events(tmp_path, monkeypatch, rec):
             db.execute("INSERT INTO events(file_id,owner,payload,created) VALUES(2,1,?,0)",(payload,))
     for _ in range(2):
         with closing(server.connect()) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 14
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 15
             assert store.read(db,1,2,rec)["status"] == "pending"
             result = store.preview(db,1,2,rec,dict(sources=["linked"],revision=0,offset_seconds=.1))
             assert result["events"][0]["sample_index"] == 1000

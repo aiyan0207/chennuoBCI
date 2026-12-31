@@ -26,7 +26,7 @@ def previous(tmp_path, monkeypatch):
 def test_upgrade_and_restore_point(previous):
     for _ in range(2):
         with closing(server.connect()) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 14
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 15
             routes = db.execute("SELECT method,path FROM api_endpoints WHERE path LIKE '/api/files/%/paradigms%'")
             assert {" ".join(row) for row in routes} == set(store.PARADIGM_ROUTES) | {store.DRAFT_ROUTE, store.RECOGNIZE_ROUTE}
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
@@ -54,7 +54,7 @@ def test_draft_migration_rollback_and_retry(previous, monkeypatch):
             assert db.execute("pragma user_version").fetchone()[0] == 10
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='paradigm_drafts'").fetchone()
     with closing(server.connect()) as db:
-        assert db.execute("pragma user_version").fetchone()[0] == 14
+        assert db.execute("pragma user_version").fetchone()[0] == 15
         assert db.execute("SELECT active_version_id FROM event_selections").fetchone()[0] == 7
 
 
@@ -65,7 +65,7 @@ def test_recognition_upgrade_preserves_draft(previous):
         db.execute("INSERT INTO paradigm_drafts VALUES(1,5,7,2,0,'{}')")
     for _ in range(2):
         with closing(server.connect()) as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 14
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 15
             assert store.get_draft(db, 1, 5)["revision"] == 2
             assert not db.execute("PRAGMA foreign_key_check").fetchall()
     backups = list(previous.glob("sample-before-v12-*.sqlite3"))

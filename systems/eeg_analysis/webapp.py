@@ -9,10 +9,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from . import server as storage, event_store, paradigm_api
 from .admin import register_admin
-from . import acquisition, paradigm_schema
+from . import acquisition, paradigm_schema, quality_api
 from .permissions import ROUTES, check_routes
 from .purchases import apply_purchase
-from .core import EEGError, load_recording, quality_report, filter_recording, psd, bandpower, align_events, preprocess_event_related
+from .core import EEGError, load_recording, filter_recording, psd, bandpower, align_events, preprocess_event_related
 
 from . import reports as report_api, report_templates
 
@@ -339,7 +339,7 @@ def _commit_staged_upload(uid: int, stage_dir: Path, names: list[str], data: dic
                       (uid,folder,display_name,str(dest),rec.sampling_rate,", ".join(dict.fromkeys(rec.units)),
                        rec.checksum,meta,created))
         result = {"id":cur.lastrowid,"name":display_name,"created":created,"file_size_bytes":dest.stat().st_size,
-                "metadata":_metadata(rec),**({"quality":quality_report(rec)} if show_quality else {})}
+                "metadata":_metadata(rec),**({"quality":quality_api.screen(rec)} if show_quality else {})}
         c.commit()
         return result
     except HTTPException:
@@ -539,7 +539,7 @@ def file_detail(fid: int,request: Request):
     if "recording.read" not in request.state.account["permissions"]:
         detail = {"id":row["id"]}
         if "quality.read" in request.state.account["permissions"]:
-            detail["quality"] = quality_report(rec)
+            detail["quality"] = quality_api.screen(rec)
         if "processing.read" in request.state.account["permissions"]:
             detail["metadata"] = _metadata(rec)
         return detail
@@ -547,7 +547,7 @@ def file_detail(fid: int,request: Request):
         state = event_store.read(db, row["owner"], fid, rec)
     return {"id": fid, "name": row["name"], "created": row["created"], "folder": row["folder"],
             "file_size_bytes": file_size, "metadata": _metadata(rec),
-            **({"quality":quality_report(rec)} if "quality.read" in request.state.account["permissions"] else {}),
+            **({"quality":quality_api.screen(rec)} if "quality.read" in request.state.account["permissions"] else {}),
             "event_counts": state["counts"], "event_warnings":state["warnings"],
             "displayed_events": state["events"], "event_annotation_source": state.get("event_source", "none"),
             "active_version_id": state["active_version_id"], "event_status": state["status"]}
@@ -721,6 +721,7 @@ def _visible_result(result, grants):
         visible.pop("paradigm",None)
     if "quality.read" not in grants:
         visible.pop("quality", None)
+        visible.pop("assessment",None)
     show_psd = "analysis.psd" in grants
     show_bands = "analysis.bandpower" in grants
     if not show_psd:
@@ -762,6 +763,7 @@ async def analyze(fid: int,request: Request,background_tasks: BackgroundTasks):
     with closing(storage.connect()) as db:
         db.execute("BEGIN")
         active = event_store.active_id(db, uid, fid)
+        grants=quality_api.bind(db,row,d,grants)
         paradigm_api.bind(db,uid,fid,active,d,grants)
     mode = d.get("analysis_mode")
     if mode is None:
@@ -812,7 +814,7 @@ def _compute_analysis(row,d,grants,progress=None):
     checkpoint(8,"loading","正在读取并校验记录元数据。")
     rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
     state["source_metadata"]=_metadata(rec)
-    raw_quality=quality_report(rec) if "quality.read" in grants else None
+    raw_quality=quality_api.screen(rec) if "quality.read" in grants else None
     state["partial_result"]={"quality":raw_quality,"provenance":rec.provenance,
         "preprocessing_checks":{"record_loaded":True,"sampling_rate_hz":rec.sampling_rate,
             "channel_count":len(rec.channels),"units":sorted(set(rec.units)),
@@ -864,6 +866,8 @@ def _compute_analysis(row,d,grants,progress=None):
     result = {"event_context": context, "source_metadata":_metadata(rec), "derived_version":out.version, "provenance":out.provenance,
               "quality":raw_quality, "preprocessing":event_related.get("preprocessing",{}),
               "event_related":event_related, "selected_channel":channel}
+    if d.get("_assessment"):
+        result["assessment"]=d["_assessment"]
     if plan:
         result["paradigm"] = plan
     state["partial_result"] = result
@@ -909,6 +913,10 @@ def _run_analysis_job(job_id,fid,uid,row,d,submitted):
         if not required.issubset(current):
             raise HTTPException(403, "排队期间分析权限已变更，请重新确认后提交")
         grants = submitted.intersection(current)
+        if d.get("_assessment"):
+            with closing(storage.connect()) as db:
+                db.execute("BEGIN")
+                grants=quality_api.bind(db,row,d,grants)
         if d.get("_plan"):
             paradigm_api.require_access(grants)
             if d["_plan"].get("template_binding"):
@@ -1041,4 +1049,5 @@ app.include_router(report_api.router)
 app.include_router(report_templates.router)
 acquisition.register(app,current_user)
 paradigm_schema.register(app,current_user,ROUTES)
+quality_api.register(app,current_user,owned_file,_recording,ROUTES)
 check_routes(app)

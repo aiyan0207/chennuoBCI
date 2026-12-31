@@ -101,7 +101,7 @@ def _write(pdf, row, result):
                   amplitude_outliers="幅值离群", line_noise="工频干扰", high_frequency_noise="高频噪声")
     rows = []
     if quality:
-        rows = [("初筛评分", f"{quality['score']} / 100，已评估权重 {quality['coverage_percent']}%"),
+        rows = [("初筛评分", (f"{quality['score']} / 100" if quality.get("score") is not None else "未校准，不显示总分")+f"，已评估权重 {quality['coverage_percent']}%"),
                 ("规则版本", quality["config_version"])]
         for item in quality["items"]:
             score = item["score"]

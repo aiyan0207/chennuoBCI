@@ -97,21 +97,21 @@ def run(root):
     # Set storage before importing any application modules. Never accept a DB path from CLI.
     os.environ["EEG_DATA_DIR"] = str(root)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from eeg_analysis import server, report_schema, event_store, paradigm_store, acquisition, paradigm_schema
+    from eeg_analysis import server, report_schema, event_store, paradigm_store, acquisition, paradigm_schema, quality_api
     stages = {7: (report_schema, "migrate_reports"), 8: (event_store, "migrate"),
               9: (paradigm_store, "migrate"), 10: (paradigm_store, "migrate_drafts"),
               11: (paradigm_store, "migrate_recognition"), 12: (acquisition, "migrate"),
-              13: (paradigm_schema, "migrate")}
+              13: (paradigm_schema, "migrate"), 14: (quality_api, "migrate")}
     check(server.DATA == root, "isolation")
     with closing(server.connect()) as db:
         baseline = snapshot(db)
         endpoints = catalog(db)
-        check(version(db) == 14 and endpoints, "update the rehearsal for the new schema")
+        check(version(db) == 15 and endpoints, "update the rehearsal for the new schema")
     with closing(server.connect()) as db:
         check(snapshot(db) == baseline, "empty restart")
-    print("empty -> v14 OK; SQLite", sqlite3.sqlite_version)
+    print("empty -> v15 OK; SQLite", sqlite3.sqlite_version)
 
-    for v, late in [(v, False) for v in range(7, 15)] + [(7, True)]:
+    for v, late in [(v, False) for v in range(7, 16)] + [(7, True)]:
         folder = root / (str(v) + ("-late" if late else ""))
         folder.mkdir()
         server.DATA, server.DB = folder, folder / "eeg.sqlite3"
@@ -124,10 +124,10 @@ def run(root):
             seed(db, v)
             initial, old = snapshot(db), preserved(db)
         if v in stages:
-            interrupt(server.connect, stages[13 if late else v], True)
+            interrupt(server.connect, stages[14 if late else v], True)
             with readonly(server.DB) as db:
                 if late:
-                    check(version(db) == 13, "earlier committed stages")
+                    check(version(db) == 14, "earlier committed stages")
                     snapshot(db)
                 else:
                     check(snapshot(db) == initial, "transaction rollback")
@@ -140,13 +140,19 @@ def run(root):
                 check(snapshot(dest) == initial, "restored content")
             server.DB = restored
         with closing(server.connect()) as db:
-            check(version(db) == 14 and catalog(db) == endpoints, "target version or permissions")
+            check(version(db) == 15 and catalog(db) == endpoints, "target version or permissions")
             current = preserved(db)
+            if v<15:
+                before=set(old["plan_permissions"])
+                eligible={p for p in ("basic","pro") if (p,"quality.read") in before and (p,"event.manage") in before}
+                added={(p,c) for p in eligible for c in ("quality.run","quality.review")}
+                check(set(current["plan_permissions"])==before|added,"unexpected permission changes")
+                current["plan_permissions"]=[r for r in current["plan_permissions"] if r not in added]
             check(all(current[k] == rows for k, rows in old.items()), "preserved rows")
             upgraded = snapshot(db)
         with closing(server.connect()) as db:
             check(snapshot(db) == upgraded, "restart changed content")
-        print(f"v{v} -> v14 OK", "late failure" if late else "")
+        print(f"v{v} -> v15 OK", "late failure" if late else "")
 
 
 if __name__ == "__main__":

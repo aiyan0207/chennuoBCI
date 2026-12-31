@@ -1,3 +1,4 @@
+import { mountQuality } from './quality-workbench.js'
 import { renderLibrary, selectLibraryVersion } from './template-library.js'
 import { mountRecordBindings } from './template-binding.js'
 import { renderParadigms, flushDraft } from './paradigms.js'
@@ -1658,6 +1659,7 @@ function displayRecordedAt (value) {
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
 }
 const appliedTasks = new Map()
+const assessments = new Map()
 const taskFields = ['eventLabels','epochStart','epochEnd','baselineStart','baselineEnd']
 function taskTitle (plan) {
   const template = plan.config.name || {rest:'静息态',execution:'运动执行',imagery:'运动想象',custom:'自定义流程'}[plan.config.template]
@@ -1691,6 +1693,7 @@ function canOpenRecordPlans () {
 function applyRecordPlan (fileId, plan) {
   if (!can('processing.read') || currentView !== 'paradigms') return
   const id = Number(fileId)
+  assessments.delete(id)
   appliedTasks.set(id, plan)
   eventModes[id] = plan.config.goal === 'erp' ? 'event' : 'continuous'
   openDataPreprocessing(id)
@@ -1739,6 +1742,27 @@ function openFlowEditor (fileId) {
 }
 function displayTask (fileId) {
   const plan = appliedTasks.get(fileId)
+  const snapshot=assessments.get(fileId)
+  const box=document.getElementById('assessmentInfo')
+  box.replaceChildren()
+  box.hidden=!can('quality.read')
+  if(!box.hidden){
+    const link=document.createElement('button')
+    link.textContent=snapshot?'重新评估':'质量评估与参数建议'
+    link.onclick=()=>navigateTo('quality')
+    if(snapshot){
+      const clear=document.createElement('button')
+      clear.textContent='解除评估范围'
+      clear.onclick=()=>{
+        if(confirm('解除后将按常规预处理配置执行。确认解除？')){
+          assessments.delete(fileId)
+          renderPreflight()
+        }
+      }
+      box.append('评估 #'+snapshot.id+' · '+snapshot.scope.map(k=>({clean:'仅清理',erp:'ERP',psd:'连续 PSD',bandpower:'频带功率'})[k]).join('、')+' ',clear,' ')
+    }
+    box.append(link)
+  }
   const panel = document.getElementById('appliedTask')
   panel.classList.toggle('hidden', !plan)
   for (const key of taskFields) document.getElementById(key).readOnly = !!plan
@@ -1752,6 +1776,7 @@ function displayTask (fileId) {
     ? ' · '+Object.entries(config.mapping).map(([k,v])=>k+' → '+v).join('，') : '') +
     (plan.assessment.status === 'process' ? ' · 建议处理，'+plan.assessment.reasons.join('，') : '')
   panel.querySelector('button').onclick = () => {
+    assessments.delete(fileId)
     appliedTasks.delete(fileId)
     delete eventModes[fileId]
     renderPreflight()
@@ -2077,8 +2102,8 @@ function selectFile (id) {
   document.getElementById('appliedTask').classList.add('hidden')
   processFile.value = String(fileId)
   var settings = settingsByFile[fileId] || {}
-  low.value = settings.low || '0.5'
-  high.value = settings.high || '45'
+  low.value = settings.low ?? '0.5'
+  high.value = settings.high ?? '45'
   notch.value = settings.notch || ''
   document.getElementById('montage').value = settings.montage || 'recorded'
   document.getElementById('badChannels').value = settings.badChannels || ''
@@ -2171,39 +2196,23 @@ function renderScreenEvidence (host, quality, locate = false) {
 function renderQuality () {
   if (!can('quality.read') || !lastDetail?.quality) return
   showTasks('qualityTasks',lastDetail.id)
-  var q = lastDetail.quality
-  qualityPanel.innerHTML =
-    '<div class="row between"><div><div style="font-size:30px;font-weight:700;color:var(--blue)">' +
-    (q.score == null ? '—' : q.score) +
-    '</div><div class="sub">初筛评分 / 100</div></div><div style="min-width:220px"><div class="sub">可评估权重覆盖率</div><b>' +
-    q.coverage_percent +
-    '%</b><div class="progress"><span style="width:' +
-    q.coverage_percent +
-    '%"></span></div></div><span class="status warn">规则草案 · ' +
-    esc(qualityConfigLabel(q.config_version)) +
-    '</span></div><div class="callout warning" style="margin:12px 0">' +
-    esc(q.interpretation) +
-    '</div>' +
-    q.items
-      .map(function (i) {
-        return (
-          '<div class="quality-row"><b>' +
-          esc(qualityMetricLabel(i.id)) +
-          '</b><div><div class="row between"><span class="sub">' +
-          esc(i.reason || i.note || qualityMetricStatus(i.status)) +
-          '</span><b>' +
-          (i.score == null ? '无法评估' : i.score.toFixed(1) + ' 分') +
-          '</b></div><div class="progress"><span style="width:' +
-          (i.score == null ? 0 : i.score) +
-          '%"></span></div></div><span class="status">' +
-          i.weight +
-          '% 权重</span></div>'
-        )
-      })
-      .join('')
-  const evidence = document.createElement('div')
-  renderScreenEvidence(evidence, q)
-  qualityPanel.append(evidence)
+  const id=Number(lastDetail.id)
+  mountQuality(qualityPanel,{id,api,can,navigateTo,planId:appliedTasks.get(id)?.id,
+    params:{highpass:low.value,lowpass:high.value,notch:notch.value},
+    onApply:s=>{
+      if(currentView!=='quality'||id!==Number(selected))return
+      const event=s.scope.includes('erp')
+      if(s.plan&&(event||s.plan.config.goal==='continuous'))appliedTasks.set(id,s.plan)
+      else appliedTasks.delete(id)
+      eventModes[id]=event?'event':'continuous'
+      assessments.set(id,s)
+      const p=s.input.params
+      low.value=p.highpass||''
+      high.value=p.lowpass||''
+      notch.value=p.notch||''
+      saveRecordSettings()
+      openDataPreprocessing(id)
+    }})
 }
 function uploadSelection () {
   var mffFiles = Array.from(mff&&mff.files || []),
@@ -2684,6 +2693,12 @@ function updateProcessingChecks () {
       }))
   )
     errors.push('连接乳突参考需填写至少两个当前记录中存在的通道名。')
+  const snapshot=assessments.get(Number(selected))
+  if(snapshot){
+    const p=snapshot.input.params
+    if(p.highpass!==(lo??0)||p.lowpass!==(hi??0)||p.notch!==(nt??0)||snapshot.scope.includes('erp')!==useEvents())
+      errors.push('参数或模式已改变，请重新评估或解除评估范围。')
+  }
   const bound = appliedTasks.get(Number(selected))
   if (!eventCacheByFile[selected] && !bound && document.getElementById('eventMode').disabled) errors.push('正在读取事件，请稍候。')
   if (bound?.config.goal === 'erp' && (!useEvents() || eventCacheByFile[selected]?.active_version_id !== bound.event_version_id)) {
@@ -2817,6 +2832,7 @@ async function analyze (icaExclude) {
           .filter(Boolean),
         analysis_mode: useEvents() ? 'event' : 'continuous',
         event_version_id: useEvents() ? eventCacheByFile[selected].active_version_id : null,
+        assessment_snapshot_id: assessments.get(fileId)?.id,
         paradigm_id: appliedTasks.get(fileId)?.id,
         event_labels: !useEvents() ? [] : appliedTasks.has(fileId)
           ? Object.keys(appliedTasks.get(fileId).config.mapping) : document

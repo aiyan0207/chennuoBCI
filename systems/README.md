@@ -12,7 +12,7 @@
 
 ## 账号管理与首次升级
 
-先停止旧服务并备份整个数据目录。不要让新旧后端同时访问数据库。v6.1 权限结构对应 SQLite user_version=7。当前代码首次连接会分阶段迁移至 user_version=14，每段独立提交。只读盘点请使用 SQLite mode=ro，避免调用 server.connect()。中途失败应恢复升级前完整备份及配套程序，禁止仅修改版本号，需要 SQLite 3.35 或更高版本。升级保留原有版本标识、用户身份及数据归属。功能使用 system_permissions 表，接口使用 api_endpoints 表，permission_endpoints 保存多对多关联，版本授权写入 plan_permissions。原有角色限制折算成受限版本。若账号在回退默认版本时可能获得额外权限，迁移中止，需先复核原库。升级完成后旧版接口 /api/admin/roles 移除，GET /api/admin/permissions 只提供接口目录。回退时应同时恢复升级前的代码和数据库，先保存升级后产生的变更。
+先停止旧服务并备份整个数据目录。不要让新旧后端同时访问数据库。v6.1 权限结构对应 SQLite user_version=7。当前代码首次连接会分阶段迁移至 user_version=15，每段独立提交。只读盘点请使用 SQLite mode=ro，避免调用 server.connect()。中途失败应恢复升级前完整备份及配套程序，禁止仅修改版本号，需要 SQLite 3.35 或更高版本。升级保留原有版本标识、用户身份及数据归属。功能使用 system_permissions 表，接口使用 api_endpoints 表，permission_endpoints 保存多对多关联，版本授权写入 plan_permissions。原有角色限制折算成受限版本。若账号在回退默认版本时可能获得额外权限，迁移中止，需先复核原库。升级完成后旧版接口 /api/admin/roles 移除，GET /api/admin/permissions 只提供接口目录。回退时应同时恢复升级前的代码和数据库，先保存升级后产生的变更。
 
 在 systems 目录使用服务对应的 Python 环境和 EEG_DATA_DIR，核对目标账号编号后运行 `python -m eeg_analysis.admin bootstrap <用户编号>`，将占位符替换为数字。此命令仅限系统尚无管理员时使用，不改变软件版本等级。重新登录后从右上角用户名进入「管理后台」。管理接口 /api/admin 仅允许管理员访问，写操作要求同源，反向代理应保留原始主机名和协议。
 

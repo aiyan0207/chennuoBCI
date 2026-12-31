@@ -32,7 +32,9 @@ PARADIGM_LABELS = {
     "paradigm.read": "查看实验范式库", "paradigm.edit": "设计、识别和发布范式",
     "paradigm.bind": "关联范式与维护记录方案", "paradigm.share": "共享范式及申请公开",
 }
+QUALITY_LABELS = {"quality.run":"预评估与保存质量快照","quality.review":"记录及撤销通道复核意见"}
 PERMISSION_LABELS = {
+    **QUALITY_LABELS,
     **PARADIGM_LABELS,
     **REPORT_ADDITIONS,
     **LEGACY_LABELS, "analysis.run": "运行分析",
@@ -41,6 +43,7 @@ PERMISSION_LABELS = {
     "analysis.psd": "功率谱密度", "analysis.bandpower": "频带功率",
 }
 PERMISSION_DEPENDENCIES = {
+    "quality.run":["quality.read"], "quality.review":["quality.run"],
     "paradigm.edit": ["paradigm.read"], "paradigm.share": ["paradigm.read"],
     "paradigm.bind": ["paradigm.read","recording.read","event.manage","quality.read"],
     "report.generate": ["report.read", "analysis.read"],
@@ -301,6 +304,15 @@ def connect():
                 if initial_version == 13:
                     backup_before(DB, 14)
                 paradigm_schema.migrate(c)
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] == 14:
+            from .paradigm_store import backup_before
+            from . import quality_api
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] == 14:
+                if initial_version == 14:
+                    backup_before(DB, 15)
+                quality_api.migrate(c)
             c.commit()
         c.execute("PRAGMA foreign_keys=ON")
         return c
