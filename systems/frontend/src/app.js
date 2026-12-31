@@ -1,3 +1,10 @@
+import { renderLibrary, selectLibraryVersion } from './template-library.js'
+import { mountRecordBindings } from './template-binding.js'
+import { renderParadigms, flushDraft } from './paradigms.js'
+import { detailWave } from './detail-wave.js'
+import { manageEvents, eventTable } from './events.js'
+import {createReports} from './reports.js'
+import { mountAssignment } from './assignment.js'
 import { api } from './api/client.js'
 import { renderAdmin } from './admin/index.js'
 import { initRouter, navigateTo, resolveRoute } from './router.js'
@@ -155,6 +162,7 @@ var files = [],
   eventCacheByFile = {},
   eventSelectedId = null,
   eventAssociationRequest = 0,
+  eventImportRequest = 0,
   recordingsPage = 1,
   recordingsPageSize = 10,
   rawEegData = null,
@@ -176,6 +184,7 @@ const pagePermissions = {
   results: 'analysis.read', reports: 'report.read'
 }
 function canOpen (page) {
+  if (page === 'paradigms') return can('paradigm.read') || canOpenRecordPlans()
   return page === 'admin' ? accountInfo.role === 'admin' : can(pagePermissions[page])
 }
 function applyPermissions (root) {
@@ -231,7 +240,8 @@ function applyAccount (user) {
   adminLink.hidden = user.role !== 'admin'
   document.getElementById('accountIdentity').textContent = user.username
   const now = user.server_time ?? Date.now() / 1000
-  const deadlines = [user.expires_at, user.plan_expires_at, user.purchase?.expires_at].filter(t => t > now)
+  const entitlement = user.entitlement
+  const deadlines = [user.expires_at, user.plan_expires_at, user.purchase?.expires_at, entitlement?.next_change_at].filter(t => t > now)
   clearTimeout(entitlementTimer)
   if (deadlines.length) {
     entitlementTimer = setTimeout(refreshAccount, Math.min(2147483647, (Math.min(...deadlines) - now) * 1000 + 500))
@@ -246,6 +256,12 @@ function applyAccount (user) {
     return el
   }
   line((user.role === 'admin' ? '管理员' : '客户') + ' · ' + (user.effective_plan_name || user.effective_plan))
+  if (entitlement) {
+    line('授权来源 · ' + ({purchase: '已支付订单', manual: '管理员分配', basic: '基础版'}[entitlement.source] || '待核对'))
+    if (entitlement.next_change_at && entitlement.next_plan) {
+      line(format(entitlement.next_change_at) + ' 起切换至 ' + entitlement.next_plan)
+    }
+  }
   if (user.purchase) line(user.purchase.package_name + ' 至 ' + format(user.purchase.expires_at))
   else if (user.plan_expires_at > now) line('软件版本等级有效至 ' + format(user.plan_expires_at))
   const validity = line(user.expires_at ? '账号有效至 ' + format(user.expires_at) : '账号长期有效')
@@ -501,7 +517,6 @@ function renderAnalysisState (state) {
     .join('')
 }
 function renderICA (report) {
-  console.log('report', report)
   var host = document.getElementById('icaComponents'),
     meta = document.getElementById('icaMeta'),
     button = document.getElementById('icaApplyExclusions')
@@ -1057,9 +1072,8 @@ function fileRows (list) {
     list
       .map(function (f) {
         var m = f.metadata,
-          cachedEvents = eventCacheByFile[f.id],
-          hasLinkedEvents = !!f.has_linked_events || !!f.has_persisted_event_link || !!f.has_embedded_events || !!(cachedEvents && ((cachedEvents.linked && cachedEvents.linked.length) || (cachedEvents.embedded && cachedEvents.embedded.length))),
-          hasValidatedEventMarks = !!f.has_validated_event_marks || !!f.has_persisted_event_link || !!(cachedEvents && cachedEvents.linked && cachedEvents.linked.length)
+          hasLinkedEvents = !!f.has_linked_events,
+          hasValidatedEventMarks = !!f.has_validated_event_marks
         return (
           '<tr class="' +
           (eventSelectedId == f.id ? 'selected' : '') +
@@ -1067,7 +1081,9 @@ function fileRows (list) {
           (eventSelectedId == f.id ? 'checked' : '') +
           ' onclick="toggleEventRecord(' + f.id + ',event)"></td><td><b>' +
           esc(f.name) +
-          '</b></td><td>' +
+          '</b><div class="project-meta">' +
+          (f.assignment ? esc([f.assignment.subject,f.assignment.session,f.assignment.batch].join(' / ')) : '待归属') +
+          '</div></td><td>' +
           f.rate +
           ' Hz</td><td>' +
           (m.channels || []).length +
@@ -1077,7 +1093,9 @@ function fileRows (list) {
           (m.duration_seconds || 0).toFixed(2) +
           ' s</td><td>' +
           new Date(f.created * 1000).toLocaleDateString() +
-          '</td><td class="record-status-cell"><span class="status ' + (f.validated === false ? 'warn' : 'good') + '">' + (f.validated === false ? '未校验' : '已校验') + '</span><span class="status ' + (hasLinkedEvents ? 'good' : 'warn') + '">' + (hasLinkedEvents ? '已关联事件' : '未关联事件') + '</span><span class="status ' + (hasValidatedEventMarks ? 'good' : 'warn') + '">' + (hasValidatedEventMarks ? '事件标记已校验' : '事件标记未校验') + '</span></td><td class="record-action-cell"><button class="detail-action process-action" onclick="openDataPreprocessing(' + f.id + ',event)">数据处理</button><button class="detail-action" onclick="openFileDetail(' + f.id + ',event)">查看详情</button></td></tr>'
+          '</td><td class="record-status-cell"><span class="status ' + (f.validated === false ? 'warn' : 'good') + '">' + (f.validated === false ? '未校验' : '已校验') + '</span><span class="status ' + (hasLinkedEvents ? 'good' : 'warn') + '">' + esc(({pending:'待确认',notes:'仅非实验标注',confirmed:'已采用',error:'解析异常',none:'无事件'})[f.event_status] || '待检查') + (f.event_count == null ? '' : ' · '+Number(f.event_count)) + '</span><span class="status ' + (hasValidatedEventMarks ? 'good' : 'warn') + '">' + (hasValidatedEventMarks ? '事件标记已校验' : '事件标记未校验') + '</span></td><td class="record-action-cell"><button class="detail-action process-action" onclick="openDataPreprocessing(' + f.id + ',event)">数据处理</button><button class="detail-action" onclick="openFileDetail(' + f.id + ',event)">查看详情</button>' +
+          (can('event.manage') ? '<button class="detail-action" onclick="manageRecord(' + f.id + ',event)">管理事件</button>' : '') +
+          (reportsUI.generate() ? '<button class="detail-action" data-generate-file="' + f.id + '">生成报告</button>' : '') + '</td></tr>'
         )
       })
       .join('') +
@@ -1152,6 +1170,7 @@ function renderPaginationMarkup (current, pageCount, pageSize, total) {
   }).join('') + '<button class="pagination-arrow" aria-label="下一页" ' + (current >= pageCount ? 'disabled' : '') + ' onclick="changeRecordingsPage(1)">›</button></div><div class="pagination-tools"><label class="pagination-size-label"><select aria-label="每页条数" onchange="changeRecordingsPageSize(this.value)"><option value="10" ' + (pageSize === 10 ? 'selected' : '') + '>10 条/页</option><option value="20" ' + (pageSize === 20 ? 'selected' : '') + '>20 条/页</option><option value="50" ' + (pageSize === 50 ? 'selected' : '') + '>50 条/页</option></select></label><label class="pagination-jump-label" for="recordingsPageJump">跳至</label><input id="recordingsPageJump" class="pagination-jump" type="number" min="1" max="' + pageCount + '" value="' + current + '" aria-label="跳转到页码" onchange="jumpRecordingsPage()" onkeydown="if(event.key===\'Enter\')jumpRecordingsPage()"><span>页</span></div><span class="pagination-count">共 <span class="pagination-count-num">' + total + '</span> 条记录</span>'
 }
 function toggleEventRecord (id, event) {
+  if (event?.target.closest('[data-generate-file]')) return
   if (!can('event.manage')) return
   if (event) event.stopPropagation()
   eventSelectedId = Number(eventSelectedId) === Number(id) ? null : Number(id)
@@ -1169,9 +1188,11 @@ function openDataPreprocessing (id, event) {
   navigateTo('processing')
 }
 function loadEventAssociation (id) {
+  eventRows.disabled = false
   var requestId = ++eventAssociationRequest
   id = id == null ? null : Number(id)
   var info = document.getElementById('eventSelectionInfo'), source = document.getElementById('eventSourceInfo'), drop = document.getElementById('eventFileDropzone'), form = document.getElementById('eventForm'), listPanel = document.getElementById('eventListPanel')
+  eventMsg.classList.add('hidden')
   form.classList.add('hidden'); drop.classList.add('hidden'); eventRows.value = ''; eventConfirmed.checked = false; eventOffset.value = '0'
   if (listPanel) listPanel.classList.add('hidden')
   if (!id) { eventFile.value = ''; info.textContent = '请在脑电数据列表前勾选一条记录。选择框外观为复选框，但同一时间只允许选择一条。'; source.textContent = '选中记录后会先检查文件内及已有的事件标记。'; return }
@@ -1180,53 +1201,64 @@ function loadEventAssociation (id) {
   if (fileInput) fileInput.value = ''
   if (fileSummary) fileSummary.textContent = '尚未选择事件文件'
   api('/api/files/' + id + '/events').then(function (data) {
+    const valid = () => requestId === eventAssociationRequest && Number(eventSelectedId) === id
+    if (!valid()) return
+    if (data.warnings?.length) {
+      const retry = document.createElement('button')
+      retry.textContent = '重新读取'
+      retry.onclick = () => loadEventAssociation(id)
+      info.append(retry)
+    }
     eventCacheByFile[id] = data
-    if (requestId !== eventAssociationRequest || Number(eventSelectedId) !== id) return
-    var embedded = data.embedded || [], linked = data.linked || []
-    var record = files.find(function (item) { return Number(item.id) === id })
-    if (record) {
-      record.has_persisted_event_link = linked.length > 0
-      record.has_embedded_events = embedded.length > 0
-      record.has_linked_events = linked.length > 0 || embedded.length > 0
-      record.has_validated_event_marks = linked.length > 0
-    }
-    renderFiles()
-    if (linked.length) {
-      source.textContent = '已有关联事件标记（' + linked.length + ' 条），当前记录无需重复关联。'
-      renderAssociatedEventList(linked)
-      return
-    }
-    if (embedded.length) {
-      source.textContent = 'EEG 文件内含 ' + embedded.length + ' 条事件标记。无需上传事件文件；请核对偏移并完成现有的校验与关联流程。'
-      eventRows.value = embedded.map(function (item) { return Number(item.onset_seconds || 0) + ',' + String(item.label || '').replace(/[\r\n,]/g, ' ') + ',' + Number(item.duration_seconds || 0) }).join('\n')
-    } else {
-      source.textContent = '该 EEG 记录中没有检测到内嵌或已关联事件。请上传博睿康 evt.bdf 或 CSV/TSV/TXT，再核对偏移并校验关联。'
-      drop.classList.remove('hidden')
-    }
-    form.classList.remove('hidden')
-  }).catch(function (error) {
-    if (requestId !== eventAssociationRequest || Number(eventSelectedId) !== id) return
-    source.textContent = '读取事件信息失败：' + error.message
-    drop.classList.remove('hidden')
-    form.classList.remove('hidden')
+    manageEvents(id, data, api, async () => {
+      delete eventCacheByFile[id]
+      lastDetail = null
+      appliedTasks.delete(id)
+      delete eventModes[id]
+      try { await refresh() } finally {
+        if (valid()) {
+          if (currentView === 'recording') loadRecordingDetails(id)
+          loadEventAssociation(id)
+        }
+      }
+    }, () => {
+      appliedTasks.delete(id)
+      eventModes[id] = 'continuous'
+      openDataPreprocessing(id)
+    }, valid, () => {
+      toggleEventRecord(id)
+      if (currentView === 'recording') navigateTo('recordings')
+    })
+  }).catch(error => {
+    if (requestId !== eventAssociationRequest) return
+    source.textContent = '读取失败，' + error.message
+    const retry = document.createElement('button')
+    retry.textContent = '重新读取'
+    retry.onclick = () => loadEventAssociation(id)
+    source.append(retry)
   })
 }
-function renderAssociatedEventList (events) {
-  var panel = document.getElementById('eventListPanel'), title = document.getElementById('eventListTitle'), table = document.getElementById('eventListTable')
-  if (!panel || !title || !table) return
-  if (!events || !events.length) { panel.classList.add('hidden'); table.innerHTML = ''; return }
-  title.textContent = '已关联事件列表（' + events.length + ' 条）'
-  table.innerHTML = '<div class="tablewrap"><table><thead><tr><th>序号</th><th>事件时间 (秒)</th><th>事件标签</th><th>时长 (秒)</th><th>采样点</th></tr></thead><tbody>' + events.map(function (item, index) {
-    var onset = Number(item.onset_seconds), duration = Number(item.duration_seconds || 0), sample = item.sample_index == null ? '—' : Number(item.sample_index).toLocaleString()
-    return '<tr><td>' + (index + 1) + '</td><td>' + (Number.isFinite(onset) ? onset.toFixed(3) : '—') + '</td><td>' + esc(item.label || '未命名事件') + '</td><td>' + (Number.isFinite(duration) ? duration.toFixed(3) : '—') + '</td><td>' + sample + '</td></tr>'
-  }).join('') + '</tbody></table></div>'
-  panel.classList.remove('hidden')
+function manageRecord (id, event) {
+  event?.stopPropagation()
+  if (!can('event.manage')) return
+  eventSelectedId = Number(id)
+  if (currentView === 'recording' && resolveRoute().fileId === eventSelectedId) {
+    document.getElementById('detailEventManager').append(document.getElementById('eventAssociationPanel'))
+  } else {
+    navigateTo('recordings')
+  }
+  renderFiles()
+  loadEventAssociation(id)
+  requestAnimationFrame(() => document.getElementById('eventAssociationPanel').scrollIntoView({block:'start'}))
 }
 async function readEventSourceFile (file) {
   if (!file || !eventSelectedId) { showMsg('eventMsg', '请先选择一条 EEG 记录，再选择事件文件。', true); return }
   var recordId = Number(eventSelectedId)
-  var requestId = eventAssociationRequest
+  var requestId = eventAssociationRequest, importId = ++eventImportRequest
   var summary = document.getElementById('eventFileSummary')
+  eventRows.disabled = true
+  eventRows.value = ''
+  eventRows.dispatchEvent(new Event('input',{bubbles:true}))
   summary.textContent = '正在读取 ' + file.name + '…'
   try {
     var items = []
@@ -1235,34 +1267,39 @@ async function readEventSourceFile (file) {
       var formData = new FormData()
       formData.append('event_file', file, file.name)
       var imported = await api('/api/files/' + recordId + '/events/import', { method: 'POST', body: formData })
-      if (Number(eventSelectedId) !== recordId || requestId !== eventAssociationRequest) return
+      if (Number(eventSelectedId) !== recordId || requestId !== eventAssociationRequest || importId !== eventImportRequest) return
       items = (imported.events || []).map(function (item) {
-        return [Number(item.onset_seconds), String(item.label || '').replace(/[\r\n,]/g, ' '), Number(item.duration_seconds || 0)].join(',')
+        if (/[\r\n,]/.test(item.label)) throw new Error('标注中包含换行或逗号，请核对后手动录入。')
+        return [Number(item.onset_seconds), String(item.label || ''), item.duration_seconds ?? ''].join(',')
       })
       if (!items.length) throw new Error('BDF 事件文件中未找到可导入的标注。')
       summary.textContent = file.name + ' · 已读取 ' + items.length + ' 条 BDF+ 事件标记；请确认偏移后校验关联。'
     } else {
       var text = (await file.text()).replace(/^\uFEFF/, ''), lines = text.split(/\r?\n/).filter(function (line) { return line.trim() })
-      if (Number(eventSelectedId) !== recordId || requestId !== eventAssociationRequest) return
+      if (Number(eventSelectedId) !== recordId || requestId !== eventAssociationRequest || importId !== eventImportRequest) return
+      if (!lines.length) throw new Error('事件文件为空')
       var delimiter = lines[0].includes('\t') ? '\t' : lines[0].includes(';') && !lines[0].includes(',') ? ';' : ','
       lines.forEach(function (line, index) {
         var columns = line.split(delimiter).map(function (value) { return value.trim().replace(/^"|"$/g, '') })
-        if (index === 0 && !Number.isFinite(Number(columns[0]))) return
-        var onset = Number(columns[0]), label = columns[1] || '', duration = Number(columns[2] || 0)
-        if (!Number.isFinite(onset) || !label || !Number.isFinite(duration) || duration < 0) throw new Error('第 ' + (index + 1) + ' 行无效；格式需为 时间秒,标签,时长秒。')
+        if (index === 0 && /^(onset(_seconds)?|time(_seconds)?|时间秒|时间|起始时间)$/i.test(columns[0])) return
+        if (!columns[0] || columns.length > 3 || columns[1]?.includes(',')) throw new Error('第 '+(index+1)+' 行格式无效，请使用秒、标签和可选时长')
+        var onset = Number(columns[0]), label = columns[1] || '', duration = columns[2] ? Number(columns[2]) : ''
+        if (!columns[0] || !Number.isFinite(onset) || !label || (duration !== '' && !Number.isFinite(duration)) || duration < 0) throw new Error('第 ' + (index + 1) + ' 行无效；格式需为 时间秒,标签,时长秒。')
         items.push([onset, label.replace(/[\r\n,]/g, ' '), duration].join(','))
       })
       if (!items.length) throw new Error('事件文件中没有可用事件行。')
       summary.textContent = file.name + ' · 已读取 ' + items.length + ' 条事件；请确认偏移后校验关联。'
     }
-    if (Number(eventSelectedId) !== recordId || requestId !== eventAssociationRequest) return
+    if (Number(eventSelectedId) !== recordId || requestId !== eventAssociationRequest || importId !== eventImportRequest) return
     if (!items.length) throw new Error('事件文件中没有可用事件行。')
-    eventRows.value = items.join('\n'); document.getElementById('eventForm').classList.remove('hidden')
+    eventRows.value = items.join('\n'); eventRows.dispatchEvent(new Event('input',{bubbles:true})); document.getElementById('eventForm').classList.remove('hidden')
     showMsg('eventMsg', (isBdf ? 'BDF+ 事件文件' : '事件文件') + '已读取 ' + items.length + ' 条标记，请核对偏移并勾选确认后关联。', false)
   } catch (error) {
-    if (Number(eventSelectedId) !== recordId || requestId !== eventAssociationRequest) return
+    if (Number(eventSelectedId) !== recordId || requestId !== eventAssociationRequest || importId !== eventImportRequest) return
     summary.textContent = file.name + ' · 读取失败'
     showMsg('eventMsg', error.message, true)
+  } finally {
+    if (importId === eventImportRequest) eventRows.disabled = false
   }
 }
 function renderProjects () {
@@ -1297,7 +1334,8 @@ function renderProjects () {
           count +
           ' 条记录</span></div><div class="project-card-main"><div class="project-card-copy"><h3>' +
           esc(f.name) +
-          '</h3><div class="project-meta">创建于 ' +
+          '</h3><div class="project-meta">受试者 ' + (f.subject_count || 0) + ' · 会话 ' + (f.session_count || 0) +
+          ' · 批次 ' + (f.batch_count || 0) + ' · 待归属 ' + (f.unassigned_count || 0) + '<br>创建于 ' +
           date +
           "</div></div><button onclick=\"openProject('" +
           esc(id) +
@@ -1408,6 +1446,7 @@ function createFolderFromDialog (event) {
 }
 function renderRoute (view, projectId, fileId, tab) {
   setMenu(false)
+  if (view !== 'reports') reportsUI.stop()
   var previousView = currentView
   if (view === 'upload' && previousView !== 'upload') {
     uploadWorkflow.classList.remove('hidden')
@@ -1419,6 +1458,18 @@ function renderRoute (view, projectId, fileId, tab) {
       false
     )
   }
+  const manager = document.getElementById('eventAssociationPanel')
+  if (manager.parentElement.id === 'detailEventManager' && (view !== 'recording' || fileId !== eventSelectedId)) {
+    document.getElementById('view-recordings').append(manager)
+    eventSelectedId = null
+    loadEventAssociation(null)
+    renderFiles()
+  }
+  if (currentView === 'paradigms') {
+    flushDraft()
+    document.getElementById('templateLibrary').replaceChildren()
+  }
+  if (view !== "recording") detailWave.clear()
   currentView = view
   document.querySelectorAll('.view').forEach(function (x) {
     x.classList.add('hidden')
@@ -1438,6 +1489,10 @@ function renderRoute (view, projectId, fileId, tab) {
   crumb.textContent = nav?.querySelector('.label').textContent || '管理后台'
   if (view === 'admin') {
     renderAdmin(tab, accountInfo)
+    return
+  }
+  if (view === 'paradigms') {
+    openFlowEditor(fileId)
     return
   }
   if (view === 'reports') loadReports()
@@ -1465,6 +1520,10 @@ function renderRoute (view, projectId, fileId, tab) {
     crumb.textContent = '脑电数据 / 记录详情'
     loadRecordingDetails(fileId)
   }
+  if ((view === 'processing' || view === 'quality') && selected && Number(lastDetail?.id) !== Number(selected)) {
+    selectFile(selected)
+    return
+  }
   if (view === 'quality' && selected) {
     qualityFile.value = selected
     renderQuality()
@@ -1479,12 +1538,25 @@ function renderRoute (view, projectId, fileId, tab) {
     else if (lastFailureReport) showAnalysisFailure(lastFailureReport)
   }
 }
-function routeFromLocation (route) {
+let navigationRevision = 0
+async function routeFromLocation (route) {
+  const revision = ++navigationRevision
+  const editor = document.querySelector('#templateLibrary .te')
+  if (currentView === 'paradigms' && editor) {
+    const detail = {}
+    editor.dispatchEvent(new CustomEvent('template-flush',{detail}))
+    const saved = await detail.wait
+    if (revision !== navigationRevision) return
+    if (saved === false && !window.confirm('草稿未保存，仍要离开并放弃本地修改吗？')) {
+      history.replaceState(null,'','#/paradigms')
+      return
+    }
+  }
   if (!accountInfo) return
   if (route) refreshAccount()
   route = route || resolveRoute()
   if (!canOpen(route.name)) {
-    const first = ['overview', 'recordings', 'quality', 'processing', 'reports', 'admin'].find(canOpen)
+    const first = ['overview', 'recordings', 'paradigms', 'quality', 'processing', 'reports', 'admin'].find(canOpen)
     if (!first) return renderRoute('unavailable')
     navigateTo(first === 'overview' ? 'home' : first)
     return
@@ -1512,6 +1584,7 @@ function navigate (view) {
   var routes = {
     overview: 'home',
     recordings: 'recordings',
+    paradigms: 'paradigms',
     quality: 'quality',
     processing: 'processing',
     reports: 'reports'
@@ -1584,7 +1657,109 @@ function displayRecordedAt (value) {
   var date = new Date(value)
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
 }
+const appliedTasks = new Map()
+const taskFields = ['eventLabels','epochStart','epochEnd','baselineStart','baselineEnd']
+function taskTitle (plan) {
+  const template = plan.config.name || {rest:'静息态',execution:'运动执行',imagery:'运动想象',custom:'自定义流程'}[plan.config.template]
+  return template + ' · ' + ({erp:'ERP',erd:'ERD/ERS',continuous:'连续分析'})[plan.config.goal] + ' · 方案 #' + plan.id
+}
+function showTasks (container, id) {
+  const parent = document.getElementById(container)
+  parent.replaceChildren()
+  if (!can('quality.read') || !(can('recording.read') || can('processing.read'))) {
+    parent.textContent = '实验范式与任务适用性需要质量评估及记录或预处理查看权限。'
+    return
+  }
+  const host = document.createElement('section')
+  host.className = 'card pg-shortcut'
+  const text = document.createElement('div')
+  text.textContent = '实验范式与任务适用性'
+  const link = document.createElement('button')
+  link.textContent = '打开实验流程编辑器'
+  link.onclick = () => navigateTo('paradigms/' + id)
+  host.append(text, link)
+  parent.append(host)
+  api('/api/files/' + id + '/paradigms').then(({plans}) => {
+    const plan = plans[0]
+    if (plan) text.textContent = taskTitle(plan) + (plan.stale ? ' · 事件已变更，请重新核对' :
+      ' · 保存时评估为' + ({ready:'可执行',process:'建议处理',review:'需确认',blocked:'当前任务不可执行'})[plan.assessment.status])
+  }).catch(e => { text.textContent = e.message })
+}
+function canOpenRecordPlans () {
+  return can('quality.read') && (can('recording.read') || can('processing.read'))
+}
+function applyRecordPlan (fileId, plan) {
+  if (!can('processing.read') || currentView !== 'paradigms') return
+  const id = Number(fileId)
+  appliedTasks.set(id, plan)
+  eventModes[id] = plan.config.goal === 'erp' ? 'event' : 'continuous'
+  openDataPreprocessing(id)
+}
+function openFlowEditor (fileId) {
+  const library = document.getElementById('templateLibrary')
+  const linked = document.getElementById('recordBindings')
+  const showLibrary = can('paradigm.read') && (!fileId || !canOpenRecordPlans())
+  const back = document.getElementById('libraryHome')
+  back.hidden = showLibrary || !can('paradigm.read')
+  back.onclick = () => navigateTo('paradigms')
+  document.getElementById('flowPicker').classList.toggle('hidden', !canOpenRecordPlans() || !files.length)
+  document.getElementById('paradigmHint').textContent = showLibrary
+    ? '先设计并发布范式，再为每条脑电记录单独核对事件和参数。'
+    : '查看记录关联的范式，或单独编排本次实验流程。'
+  library.replaceChildren()
+  linked.replaceChildren()
+  const picker = document.getElementById('flowFile')
+  const host = document.getElementById('flowEditor')
+  picker.replaceChildren(new Option('请选择脑电记录', ''), ...files.map(f => new Option('#' + f.id + ' · ' + f.name, f.id)))
+  const id = showLibrary ? 0 : Number(fileId ?? selected)
+  picker.value = files.some(f => Number(f.id) === id) ? String(id) : ''
+  picker.onchange = () => {
+    if (picker.value) navigateTo('paradigms/' + picker.value)
+    else picker.value = fileId || ''
+  }
+  host.classList.toggle('hidden', showLibrary)
+  library.classList.toggle('hidden', !showLibrary)
+  if (showLibrary) {
+    host.replaceChildren()
+    renderLibrary({can, account:accountInfo, files, navigateTo, onApply:can('processing.read') ? applyRecordPlan : null})
+    return
+  }
+  if (picker.value) {
+    selected = id
+    if (can('paradigm.bind')) {
+      const node = document.createElement('div')
+      linked.append(node)
+      mountRecordBindings(node,{selectLibraryVersion,fileId:id,onApply:can('processing.read') ? applyRecordPlan : null,navigateTo})
+    }
+  }
+  renderParadigms(host, Number(picker.value), {api, can, onTemplate:v=>{
+    selectLibraryVersion(v.template_id,v.id)
+    navigateTo('paradigms')
+  }, onApply:plan => applyRecordPlan(id,plan)})
+}
+function displayTask (fileId) {
+  const plan = appliedTasks.get(fileId)
+  const panel = document.getElementById('appliedTask')
+  panel.classList.toggle('hidden', !plan)
+  for (const key of taskFields) document.getElementById(key).readOnly = !!plan
+  if (!plan) return
+  const config = plan.config
+  if (config.goal === 'erp') {
+    const values = [Object.keys(config.mapping).join(', '), ...config.epoch, ...config.baseline]
+    taskFields.forEach((key,i) => { document.getElementById(key).value = values[i] })
+  }
+  panel.querySelector('span').textContent = taskTitle(plan) + (config.goal === 'erp'
+    ? ' · '+Object.entries(config.mapping).map(([k,v])=>k+' → '+v).join('，') : '') +
+    (plan.assessment.status === 'process' ? ' · 建议处理，'+plan.assessment.reasons.join('，') : '')
+  panel.querySelector('button').onclick = () => {
+    appliedTasks.delete(fileId)
+    delete eventModes[fileId]
+    renderPreflight()
+  }
+}
 function renderRecordingDetails (detail) {
+  mountAssignment(detail.id, folders, files, can, async () => { await refresh(); return files })
+  showTasks('recordTasks',detail.id)
   var meta = detail.metadata || {},
     channels = Array.isArray(meta.channels) ? meta.channels : [],
     unitsList = Array.isArray(meta.units)
@@ -1594,7 +1769,7 @@ function renderRecordingDetails (detail) {
       ? meta.annotation_labels
       : [],
     fileName = detail.name || meta.source || '未知记录',
-    extension = (fileName.match(/\.([^.]+)$/) || [])[1]
+    extension = meta.format || ((meta.source || fileName).match(/\.([^.]+)$/) || [])[1]
   recordTitle.textContent = fileName
   recordStatus.textContent = '已导入 · 原始记录只读'
   recordStatus.className = 'status good'
@@ -1615,6 +1790,17 @@ function renderRecordingDetails (detail) {
         ? meta.reference
         : '未知 / 文件未提供'
   var items = [
+    ['项目', folders.find(f => f.id === detail.folder)?.name || '未归档'],
+    ['采样点数', meta.samples ?? '未知'],
+    ['时间轴（起点至末样点）', meta.time_axis ? meta.time_axis.start_seconds + ' – ' + meta.time_axis.last_sample_seconds + ' 秒' : '未知'],
+    ['采样间隔', meta.time_axis ? Number((1000 * meta.time_axis.step_seconds).toPrecision(7)) + ' ms' : '未知'],
+    ['原始单位', [...new Set(meta.original_units || [])].join('、') || '未记录'],
+    ['坐标覆盖', Object.keys(meta.channel_positions || {}).length + ' / ' + channels.length],
+    ['辅助通道', (meta.auxiliary_channels || []).map(c=>c.name+' ('+c.type+')').join('、') || '无 / 未提供'],
+    ['采集设备', meta.provenance?.[0]?.device || '未知'],
+    ['文件记录的高通 / 低通', [meta.provenance?.[0]?.highpass,meta.provenance?.[0]?.lowpass].map(x=>x==null?'未知':x+' Hz').join(' / ')],
+    ['解析器', [meta.provenance?.[0]?.reader,meta.provenance?.[0]?.mne_version].filter(Boolean).join(' ') || '未知'],
+    ['文件校验摘要', meta.checksum_sha256?.slice(0,16) || '未知'],
     ['记录时间', displayRecordedAt(meta.recorded_at)],
     ['记录时长', formatDuration(meta.duration_seconds)],
     ['主文件大小', formatFileSize(detail.file_size_bytes)],
@@ -1648,64 +1834,60 @@ function renderRecordingDetails (detail) {
       )
     })
     .join('')
+  const notices = document.getElementById('recordReadWarnings')
+  const warnings = [...(meta.read_warnings || [])]
+  if (meta.voltage_units_confirmed === false) warnings.push('电压单位尚未确认。请核实采集单位后再执行依赖电压换算的分析。')
+  notices.textContent = warnings.join(' · ')
+  notices.hidden = !warnings.length
   recordChannels.innerHTML = channels.length
     ? channels
-        .map(function (name) {
-          return '<span class="record-channel">' + esc(name) + '</span>'
+        .map(function (name, index) {
+          const xyz = meta.channel_positions?.[name]
+          return '<span class="record-channel" title="' + esc(xyz ? '文件坐标 (m) '+xyz.join(', ') : '未记录坐标') + '">' + esc(name) + ' · ' + esc(meta.units?.[index] || '未知') + '</span>'
         })
         .join('')
     : '<span class="record-annotation-empty">文件未提供可识别的 EEG 通道名称。</span>'
-  recordAnnotations.innerHTML = labels.length
-    ? labels
-        .map(function (label) {
-          return '<span class="record-channel">' + esc(label) + '</span>'
-        })
-        .join('')
-    : '<span class="record-annotation-empty">文件中没有可读取的事件标注。</span>'
-  var displayedEvents = Array.isArray(detail.displayed_events)
-      ? detail.displayed_events
-      : [],
-    annotationSource = detail.event_annotation_source || 'none',
-    sourceText = annotationSource === 'embedded'
-      ? '来源：EEG 文件内嵌标注'
-      : annotationSource === 'linked'
-      ? '来源：数据库中已关联的事件标记'
-      : '来源：无可显示事件标注'
-  recordAnnotationSource.textContent = displayedEvents.length
-    ? sourceText + ' · 共 ' + displayedEvents.length + ' 条'
-    : labels.length
-    ? '来源：EEG 文件内嵌标注 · 共 ' + labels.length + ' 个标签'
-    : sourceText
-  if (displayedEvents.length) {
-    var samplingRate = Number(meta.sampling_rate_hz)
-    recordAnnotations.innerHTML =
-      '<div class="tablewrap"><table><thead><tr><th>序号</th><th>事件时间 (秒)</th><th>事件标签</th><th>时长 (秒)</th><th>采样点</th></tr></thead><tbody>' +
-      displayedEvents.map(function (event, index) {
-        var onset = Number(event.onset_seconds),
-          duration = Number(event.duration_seconds || 0),
-          sample = event.sample_index == null && Number.isFinite(onset) && samplingRate > 0
-            ? Math.round(onset * samplingRate).toLocaleString()
-            : event.sample_index == null
-            ? '—'
-            : Number(event.sample_index).toLocaleString()
-        return '<tr><td>' + (index + 1) + '</td><td>' +
-          (Number.isFinite(onset) ? onset.toFixed(3) : '—') + '</td><td>' +
-          esc(event.label || '未命名事件') + '</td><td>' +
-          (Number.isFinite(duration) ? duration.toFixed(3) : '—') + '</td><td>' +
-          sample + '</td></tr>'
-      }).join('') + '</tbody></table></div>'
-  } else if (!labels.length) {
-    recordAnnotations.innerHTML = '<span class="record-annotation-empty">文件中没有内嵌标注，且没有已关联的事件标记。</span>'
+  const displayed = detail.displayed_events || []
+  recordAnnotationSource.textContent = detail.active_version_id
+    ? '生效版本 #' + detail.active_version_id + ' · ' + displayed.length + ' 条'
+    : detail.event_status === 'error' ? '解析异常，请核对来源'
+    : detail.event_status === 'pending' ? '待核对来源 · 这些事件尚未用于分析'
+    : '未检测到事件，可补充事件或进行连续分析'
+  const counts = detail.event_counts
+  if (counts && detail.event_status !== 'error') recordAnnotationSource.append(' · 内嵌 '+counts.embedded+' · 刺激通道 '+counts.trigger+' · 历史关联 '+counts.linked)
+  if (detail.event_status === 'notes') recordAnnotationSource.textContent = '仅检测到坏段或设备标注，无可用实验事件'
+  if (detail.event_warnings?.length) recordAnnotationSource.append(' · '+detail.event_warnings.join('，'))
+  if (can('event.manage')) {
+    const button = document.createElement('button')
+    button.textContent = '管理事件'
+    button.onclick = () => {
+      const manager = document.getElementById('eventAssociationPanel')
+      if (manager.parentElement.id === 'detailEventManager' && Number(eventSelectedId) === detail.id) {
+        manager.scrollIntoView({block:'start'})
+      } else manageRecord(detail.id)
+    }
+    recordAnnotationSource.append(' ', button)
   }
+  const showWave = can('processing.read')
+  if (showWave) detailWave.open(detail)
+  const screen = document.getElementById('detailScreen')
+  screen.hidden = !(can('quality.read') && detail.quality)
+  if (!screen.hidden) renderScreenEvidence(document.getElementById('detailEvidence'), detail.quality, showWave)
+  eventTable(recordAnnotations, displayed, showWave ? detailWave.locate : undefined)
   recordMessage.classList.add('hidden')
 }
 function loadRecordingDetails (id) {
+  document.getElementById('assignmentDetail').replaceChildren()
+  detailWave.clear()
   var fileId = Number(id)
   if (lastDetail && Number(lastDetail.id) === fileId) {
     renderRecordingDetails(lastDetail)
     return
   }
+  document.getElementById('recordTasks').replaceChildren()
   recordTitle.textContent = '正在读取记录…'
+  document.getElementById('detailScreen').hidden = true
+  document.getElementById('recordReadWarnings').hidden = true
   recordStatus.textContent = '读取中'
   recordStatus.className = 'status warn'
   recordMessage.classList.add('hidden')
@@ -1715,6 +1897,7 @@ function loadRecordingDetails (id) {
   recordAnnotations.innerHTML = ''
   api('/api/files/' + fileId)
     .then(function (detail) {
+      if (resolveRoute().fileId !== fileId) return
       lastDetail = detail
       lastDetailId = fileId
       selected = fileId
@@ -1723,14 +1906,20 @@ function loadRecordingDetails (id) {
       renderSelectors()
     })
     .catch(function (error) {
+      if (resolveRoute().fileId !== fileId) return
       recordStatus.textContent = '读取失败'
       recordStatus.className = 'status bad'
       recordMessage.textContent = error.message
+      const retry = document.createElement('button')
+      retry.textContent = '重新读取'
+      retry.onclick = () => loadRecordingDetails(fileId)
+      recordMessage.append(' ', retry)
       recordMessage.classList.remove('hidden')
     })
 }
 function saveRecordSettings () {
   if (!selected) return
+  const original = settingsByFile[selected] || {}
   settingsByFile[selected] = {
     low: low.value,
     high: high.value,
@@ -1746,6 +1935,9 @@ function saveRecordSettings () {
     baselineStart: document.getElementById('baselineStart').value,
     baselineEnd: document.getElementById('baselineEnd').value,
     rejectThreshold: document.getElementById('rejectThreshold').value
+  }
+  if (appliedTasks.has(Number(selected))) {
+    for (const key of taskFields) settingsByFile[selected][key] = original[key]
   }
 }
 function renderPreflight () {
@@ -1806,39 +1998,56 @@ function renderPreflight () {
     '">' +
     Object.keys(positions).length +
     ' 个通道已记录</span></div><div class="quality-row"><b>原始文件</b><span class="status good">只读保护启用</span></div>'
-  document.getElementById('eventInfo').textContent = '正在读取事件标注…'
-  var fileId = Number(selected)
-  api('/api/files/' + fileId + '/events')
-    .then(function (data) {
-      if (Number(selected) !== fileId) return
-      eventCacheByFile[fileId] = data
-      renderRawEegAnnotations()
-      var embedded = (data.sources && data.sources.embedded) || 0,
-        linked = (data.sources && data.sources.linked) || 0,
-        labels = Array.from(
-          new Set(
-            (data.events || []).map(function (event) {
-              return event.label
-            })
-          )
-        )
-      document.getElementById('eventInfo').textContent =
-        '可用事件：' +
-        (data.events || []).length +
-        ' 条（文件标注 ' +
-        embedded +
-        '，已关联 ' +
-        linked +
-        '）；标签：' +
-        (labels.join(', ') || '无')
+  const fileId = Number(selected), mode = document.getElementById('eventMode')
+  const info = document.getElementById('eventInfo'), table = document.getElementById('processingEvents')
+  displayTask(fileId)
+  const seq = ++preflightEventRequest
+  mode.disabled = true
+  info.textContent = '正在读取事件标注…'
+  table.replaceChildren()
+  mode.value = 'continuous'
+  mode.options[1].disabled = true
+  mode.onchange = () => { eventModes[fileId] = mode.value; updateProcessingChecks() }
+  delete eventCacheByFile[fileId]
+  api('/api/files/' + fileId + '/events').then(data => {
+    if (Number(selected) !== fileId || seq !== preflightEventRequest) return
+    eventCacheByFile[fileId] = data
+    renderRawEegAnnotations()
+    mode.disabled = appliedTasks.has(fileId)
+    mode.options[1].disabled = !data.active_version_id || !can('analysis.erp')
+    if (!mode.options[1].disabled) mode.value = eventModes[fileId] || 'event'
+    info.textContent = data.active_version_id
+      ? '已确认版本 #' + data.active_version_id + ' · 共 ' + data.events.length + ' 条，点击事件行定位波形'
+      : data.status === 'error' ? '事件解析异常，可继续连续分析'
+      : data.status === 'notes' ? '仅检测到非实验标注，可进行连续分析'
+      : data.status === 'pending' ? '事件尚未确认，暂时仅支持连续分析' : '无事件，可进行连续分析'
+    if (can('event.manage') && can('recording.read')) {
+      const button = document.createElement('button')
+      button.textContent = '管理事件'
+      button.onclick = () => manageRecord(fileId)
+      info.append(' ', button)
+    }
+    eventTable(table, data.events, locateEvent)
+    updateProcessingChecks()
+  }).catch(error => {
+    if (Number(selected) === fileId && seq === preflightEventRequest) {
+      mode.disabled = appliedTasks.has(fileId)
+      info.textContent = '事件读取失败，仅可连续分析。' + error.message
       updateProcessingChecks()
-    })
-    .catch(function (error) {
-      if (Number(selected) === fileId)
-        document.getElementById('eventInfo').textContent =
-          '事件读取失败：' + error.message
-    })
+    }
+  })
   updateProcessingChecks()
+}
+const eventModes = {}
+let preflightEventRequest = 0
+function locateEvent (t) {
+  const slider = document.getElementById('rawEegTime')
+  slider.value = Math.max(0, t - 1)
+  loadRawEegWindow()
+  slider.scrollIntoView({block:'center'})
+}
+function useEvents () {
+  return can('analysis.erp') && document.getElementById('eventMode').value === 'event' && !!eventCacheByFile[selected]?.active_version_id
 }
 function loadPreflight () {
   if (!can('processing.read')) return
@@ -1848,13 +2057,24 @@ function loadPreflight () {
   }
 }
 function selectFile (id) {
-  if (!id) return
+  if (!id) {
+    qualityFile.value = processFile.value = selected || ''
+    return
+  }
   var fileId = Number(id)
-  if (fileId === Number(selected) && lastDetailId === fileId) return
-  saveRecordSettings()
+  if (fileId === Number(selected) && lastDetail?.id === fileId) return
+  if (lastDetail?.id === selected) saveRecordSettings()
+  document.getElementById('processingEvents').replaceChildren()
+  document.getElementById('eventInfo').textContent = '正在读取事件…'
+  document.getElementById('eventMode').value = 'continuous'
+  document.getElementById('eventMode').options[1].disabled = true
+  ++preflightEventRequest
   selected = fileId
   lastDetail = null
   lastDetailId = null
+  document.getElementById('qualityTasks').replaceChildren()
+  qualityPanel.textContent = '正在读取所选记录的质量评估…'
+  document.getElementById('appliedTask').classList.add('hidden')
   processFile.value = String(fileId)
   var settings = settingsByFile[fileId] || {}
   low.value = settings.low || '0.5'
@@ -1886,14 +2106,13 @@ function selectFile (id) {
       if (Number(selected) !== fileId) return
       lastDetail = d
       lastDetailId = fileId
-      renderQuality()
-      loadPreflight()
       if (currentView === 'quality') navigate('quality')
       else if (currentView === 'processing') navigate('processing')
     })
     .catch(function (e) {
       if (Number(selected) !== fileId) return
       processMeta.textContent = '记录读取失败：' + e.message
+      qualityPanel.textContent = processMeta.textContent
       showMsg('procmsg', '读取记录详情失败：' + e.message, true)
     })
 }
@@ -1914,8 +2133,44 @@ function qualityMetricStatus (status) {
 function qualityConfigLabel (version) {
   return String(version || '未知').replace(/^draft-(.+)$/i, '草案 $1')
 }
+function renderScreenEvidence (host, quality, locate = false) {
+  host.replaceChildren()
+  const line = text => {
+    const node = document.createElement('p')
+    node.textContent = text
+    host.append(node)
+  }
+  const complete = quality.items.find(item => item.id === 'completeness')?.metric
+  const flat = quality.items.find(item => item.id === 'flat_channels')
+  line('可评估权重覆盖率 ' + quality.coverage_percent + '% · 仅供科研初筛，不能据此判定实验适用性。')
+  if (complete?.total_samples) line('有限数值样本 ' + complete.finite_samples + ' / ' + complete.total_samples)
+  if (!flat || !flat.intervals) return
+  if (flat.score == null) return line(flat.reason || '当前记录无法评估平直通道。')
+  line('平直检测阈值 ' + flat.threshold_seconds + ' 秒 · 全程平直 ' + (flat.channels.join('、') || '无') +
+    ' · 局部平直 ' + (flat.local_channels.join('、') || '无'))
+  if (!flat.intervals.length) return
+  line('检测到 ' + flat.interval_count + ' 个平直区间。' + (locate ? '波形中以浅黄色标出，点击区间定位。' : '请结合原始波形复核。'))
+  let cursor = 0
+  const more = document.createElement('button')
+  more.textContent = '查看更多区间'
+  const next = () => {
+    more.remove()
+    for (const segment of flat.intervals.slice(cursor, cursor + 20)) {
+      const row = document.createElement(locate ? 'button' : 'p')
+      row.textContent = segment.channel + ' · ' + segment.start_seconds + ' – ' + segment.end_seconds + ' 秒'
+      if (locate) row.onclick = () => detailWave.locate(segment.start_seconds, segment.channel)
+      host.append(row, ' ')
+      cursor++
+    }
+    if (cursor < flat.intervals.length) host.append(more)
+    else if (cursor < flat.interval_count) line('本次只返回前 ' + cursor + ' 个区间。')
+  }
+  more.onclick = next
+  next()
+}
 function renderQuality () {
   if (!can('quality.read') || !lastDetail?.quality) return
+  showTasks('qualityTasks',lastDetail.id)
   var q = lastDetail.quality
   qualityPanel.innerHTML =
     '<div class="row between"><div><div style="font-size:30px;font-weight:700;color:var(--blue)">' +
@@ -1946,6 +2201,9 @@ function renderQuality () {
         )
       })
       .join('')
+  const evidence = document.createElement('div')
+  renderScreenEvidence(evidence, q)
+  qualityPanel.append(evidence)
 }
 function uploadSelection () {
   var mffFiles = Array.from(mff&&mff.files || []),
@@ -2065,7 +2323,7 @@ function updateFileSelection (source) {
     renderUploadSteps(2)
     showMsg(
       'uploadmsg',
-      'CSV 需要明确采样率和物理单位；填写完这两项后会自动开始上传。',
+      'CSV 需要明确采样率和物理单位；填完两项并离开输入框后自动上传。',
       false
     )
     rate.focus()
@@ -2103,43 +2361,25 @@ async function readUploadResponse (response) {
   }
   return data
 }
-async function uploadMultipart (selection) {
-  var fd = new FormData()
-  selection.filesByName.forEach(function (x) {
-    fd.append('files', x.file, x.name)
-  })
-  var data = uploadPayload(selection)
-  Object.keys(data).forEach(function (key) {
-    if (key !== 'files' && data[key] != null) fd.append(key, String(data[key]))
-  })
-  return new Promise(function (resolve, reject) {
-    var xhr = new XMLHttpRequest()
-    xhr.open('POST', '/api/files', true)
-    xhr.upload.onprogress = function (event) {
-      if (!event.lengthComputable || !event.total) return
-      var ratio = event.loaded / event.total,
-        progress = Math.min(92, ratio * 92)
-      updateUploadProgress(progress, ratio >= 1 ? '上传完成，正在校验 EEG 文件…' : '正在上传并校验 EEG 文件…')
-    }
-    xhr.onerror = function () { reject(new Error('网络连接中断，上传未完成。请检查连接后重试。')) }
-    xhr.onload = function () {
-      var result = {}
-      try { result = JSON.parse(xhr.responseText || '{}') } catch {}
-      if (xhr.status >= 200 && xhr.status < 300) return resolve(result)
-      if (result.code === 'MULTIPART_PARSE_ERROR') {
-        updateUploadProgress(5, '正在切换到分片上传…')
-        return uploadChunked(selection).then(resolve, reject)
-      }
-      var error = new Error(result.detail || result.error || '导入失败')
-      error.status = xhr.status
-      error.code = result.code
-      reject(error)
-    }
-    xhr.send(fd)
-  })
+const cancelTransfer = document.getElementById('cancelTransfer')
+let cancelling = false
+let uploadMetadata = ''
+cancelTransfer.onclick = () => {
+  cancelling = true
+  cancelTransfer.disabled = true
+  cancelTransfer.textContent = '正在取消…'
+}
+async function checkCancellation () {
+  if (!cancelling) return
+  const id = activeUploadId
+  activeUploadId = null
+  await api('/api/uploads/' + id, {method:'DELETE'})
+  throw new Error('上传已取消')
 }
 async function uploadChunked (selection) {
   var data = uploadPayload(selection)
+  if (uploadMetadata !== JSON.stringify(data)) activeUploadId = null
+  uploadMetadata = JSON.stringify(data)
   if (!activeUploadId) {
     var created = await api('/api/uploads', {
       method: 'POST',
@@ -2147,6 +2387,7 @@ async function uploadChunked (selection) {
     })
     activeUploadId = created.upload_id
   }
+  await checkCancellation()
   var status = await api('/api/uploads/' + encodeURIComponent(activeUploadId))
   var chunkSize = status.chunk_size,
     totalChunks = status.files.reduce(function (sum, item) {
@@ -2171,6 +2412,7 @@ async function uploadChunked (selection) {
       chunkIndex < serverFile.chunk_count;
       chunkIndex++
     ) {
+      await checkCancellation()
       if (received.has(chunkIndex)) continue
       var start = chunkIndex * chunkSize,
         end = Math.min(file.size, start + chunkSize),
@@ -2196,6 +2438,8 @@ async function uploadChunked (selection) {
         sentBytes >= totalBytes ? '上传完成，正在校验 EEG 文件…' : '正在上传 EEG 文件…')
     }
   }
+  await checkCancellation()
+  cancelTransfer.hidden = true
   updateUploadProgress(95, '正在校验并保存 EEG 记录…')
   var result = await api(
     '/api/uploads/' + encodeURIComponent(activeUploadId) + '/complete',
@@ -2243,14 +2487,15 @@ async function uploadStrict () {
   uploadComplete.classList.add('hidden')
   var uploadingState = document.getElementById('uploadingState')
   if (uploadingState) uploadingState.classList.remove('hidden')
-  updateUploadProgress(1, totalSize >= 16 * 1024 * 1024 || activeUploadId ? '正在初始化分片上传…' : '正在上传并校验 EEG 文件…')
+  cancelling = false
+  cancelTransfer.hidden = false
+  cancelTransfer.disabled = false
+  cancelTransfer.textContent = '取消上传'
+  updateUploadProgress(1, '正在初始化分片上传…')
   renderUploadSteps(3)
   var uploadSucceeded = false
   try {
-    var result =
-      totalSize >= 16 * 1024 * 1024 || activeUploadId
-        ? await uploadChunked(selection)
-        : await uploadMultipart(selection)
+    var result = await uploadChunked(selection)
     uploadSucceeded = true
     csv.value = ''
     mff.value = ''
@@ -2265,6 +2510,7 @@ async function uploadStrict () {
       result.metadata.channels.length +
       ' 个 EEG 通道。'
     await refresh()
+    document.getElementById('uploadedDetail').onclick = () => navigateFile(result.id)
     renderUploadSteps(4)
     if (uploadingState) uploadingState.classList.add('hidden')
     uploadWorkflow.classList.add('hidden')
@@ -2280,6 +2526,7 @@ async function uploadStrict () {
         : e.message + ' 文件未能完成导入；可手动重试。',
       true
     )
+    if (e.message === '上传已取消') showMsg('uploadmsg','已取消，未生成记录。',false)
     if (!uploadSucceeded) uploadRetry.classList.remove('hidden')
   } finally {
     uploadInProgress = false
@@ -2322,7 +2569,7 @@ function uploadAnother () {
   renderUploadSteps(1)
 }
 function updateProcessingChecks () {
-  if (!lastDetail) return true
+  if (!lastDetail || Number(lastDetail.id) !== Number(selected)) return false
   var m = lastDetail.metadata || {},
     ny = Number(m.sampling_rate_hz) / 2,
     unitsSummary = Array.from(new Set(m.units || [])).join('、') || '未知',
@@ -2367,7 +2614,9 @@ function updateProcessingChecks () {
         })
       )
     ),
-    chosen = document
+    chosen = appliedTasks.get(Number(selected))?.config.goal === 'erp'
+      ? Object.keys(appliedTasks.get(Number(selected)).config.mapping)
+      : document
       .getElementById('eventLabels')
       .value.split(',')
       .map(function (x) {
@@ -2392,8 +2641,8 @@ function updateProcessingChecks () {
   ])
   checks.push([
     '事件标注',
-    events.length + ' 条 · ' + labels.length + ' 种标签',
-    events.length > 0
+    useEvents() ? events.length + ' 条 · ' + labels.length + ' 种标签' : '连续分析，不使用事件',
+    !useEvents() || events.length > 0
   ])
   checks.push(['原始文件', '只读保护已启用', true])
   if (lo !== null && (!Number.isFinite(lo) || lo <= 0 || lo >= ny))
@@ -2435,7 +2684,13 @@ function updateProcessingChecks () {
       }))
   )
     errors.push('连接乳突参考需填写至少两个当前记录中存在的通道名。')
-  if (can('analysis.erp')) {
+  const bound = appliedTasks.get(Number(selected))
+  if (!eventCacheByFile[selected] && !bound && document.getElementById('eventMode').disabled) errors.push('正在读取事件，请稍候。')
+  if (bound?.config.goal === 'erp' && (!useEvents() || eventCacheByFile[selected]?.active_version_id !== bound.event_version_id)) {
+    errors.push('已应用的方案与当前事件版本不一致，请解除方案或重新配置。')
+  }
+  document.getElementById('epochInputs').classList.toggle('hidden', !useEvents())
+  if (useEvents()) {
     if (!Number.isFinite(tmin) || !Number.isFinite(tmax) || tmin >= tmax)
       errors.push('事件分段开始时间必须是小于结束时间的有效数值。')
     if (
@@ -2484,8 +2739,8 @@ function updateProcessingChecks () {
         errors.map(esc).join('<br>') +
         '</div>'
       : '<div class="callout processing-validation-ok">参数检查通过。' +
-        (!can('analysis.erp') ? '' : events.length
-          ? '将生成事件锁定结果。'
+        (!useEvents() ? '连续分析将跳过 ERP。' : events.length
+          ? '参与分段 '+events.filter(e=>!chosen.length || chosen.includes(e.label)).length+' / '+events.length+' 条。'
           : '当前没有可用事件，运行后仍可查看预处理和频谱结果，但不会生成 ERP。') +
         '</div>')
   runAnalysis.disabled =
@@ -2560,7 +2815,11 @@ async function analyze (icaExclude) {
             return x.trim()
           })
           .filter(Boolean),
-        event_labels: !can('analysis.erp') ? [] : document
+        analysis_mode: useEvents() ? 'event' : 'continuous',
+        event_version_id: useEvents() ? eventCacheByFile[selected].active_version_id : null,
+        paradigm_id: appliedTasks.get(fileId)?.id,
+        event_labels: !useEvents() ? [] : appliedTasks.has(fileId)
+          ? Object.keys(appliedTasks.get(fileId).config.mapping) : document
           .getElementById('eventLabels')
           .value.split(',')
           .map(function (x) {
@@ -2613,6 +2872,10 @@ async function analyze (icaExclude) {
         setTimeout(resolve, 650)
       })
       job = await api('/api/analysis-jobs/' + encodeURIComponent(job.job_id))
+      if (job.summary_only) {
+        await refreshAccount()
+        return
+      }
     }
     if (job.status === 'complete') {
       updateState({
@@ -2620,6 +2883,7 @@ async function analyze (icaExclude) {
         stage: 'complete',
         progress: 100,
         message: job.message || '分析完成；原始记录未修改。',
+        jobId: job.job_id,
         result: job.result,
         finishedAt: Date.now()
       })
@@ -2679,57 +2943,6 @@ async function analyze (icaExclude) {
     }
   }
 }
-function saveEvents () {
-  var id = Number(eventFile.value),
-    rows = eventRows.value.split(/\r?\n/).filter(function (x) {
-      return x.trim()
-    })
-  if (!id) { showMsg('eventMsg', '请先在脑电数据列表中选择一条记录。', true); return }
-  if (!rows.length) { showMsg('eventMsg', '请先上传事件文件或填写事件标记。', true); return }
-  var items = rows.map(function (line) {
-    var p = line.split(',')
-    return {
-      onset_seconds: Number(p[0]),
-      label: (p[1] || '').trim(),
-      duration_seconds: Number(p[2] || 0)
-    }
-  })
-  api('/api/files/' + id + '/events', {
-    method: 'POST',
-    body: JSON.stringify({
-      events: items,
-      offset_seconds: Number(eventOffset.value),
-      confirmed: eventConfirmed.checked
-    })
-  })
-    .then(function (r) {
-      if (Number(eventSelectedId) !== id) return
-      var record = files.find(function (item) { return Number(item.id) === id })
-      if (record) {
-        record.has_persisted_event_link = true
-        record.has_linked_events = true
-        record.has_validated_event_marks = true
-      }
-      if (lastDetail && Number(lastDetail.id) === id) {
-        lastDetail = null
-        lastDetailId = null
-      }
-      renderFiles()
-      showMsg(
-        'eventMsg',
-        '已校验并关联 ' +
-          r.events.length +
-          ' 条事件；偏移 ' +
-          r.offset_seconds +
-          ' 秒。',
-        false
-      )
-      loadEventAssociation(id)
-    })
-    .catch(function (e) {
-      if (Number(eventSelectedId) === id) showMsg('eventMsg', e.message, true)
-    })
-}
 function renderPreprocessingSummary (d) {
   var prep = d.preprocessing || {},
     event = d.event_related || {}
@@ -2747,6 +2960,7 @@ function renderPreprocessingSummary (d) {
       ? '（' + prep.reference_channels.join(', ') + '）'
       : '',
     summary =
+      (d.paradigm ? taskTitle(d.paradigm) + ' · ' : '') +
       '布局 ' +
       (prep.layout || '未提供') +
       ' · 坐标通道 ' +
@@ -2758,7 +2972,9 @@ function renderPreprocessingSummary (d) {
       ' · 重参考 ' +
       (prep.reference || '未提供') +
       refs +
-      (can('analysis.erp') ? ' · ERP 通过/拒绝 ' + accepted + '/' + rejected + ' 段' : '') +
+      (d.event_context?.analysis_mode === 'continuous' ? ' · 连续分析，已跳过 ERP' :
+       d.event_context?.event_version_id ? ' · 事件版本 #' + d.event_context.event_version_id + ' · 选中 ' + d.event_context.selected_count + ' · 过滤 ' + (d.event_context.source_count - d.event_context.selected_count) : '') +
+      (can('analysis.erp') && d.event_context?.analysis_mode !== 'continuous' ? ' · ERP 通过/拒绝 ' + accepted + '/' + rejected + ' 段' : '') +
       (can('processing.ica') ? ' · ICA ' + (prep.ica
         ? prep.ica.components + ' 成分 / 排除 ' + (prep.ica.excluded_components || []).length + ' 个'
         : '未完成') : '')
@@ -3486,30 +3702,10 @@ function renderRawEegAnnotations () {
   var events =
       (eventCacheByFile[selected] && eventCacheByFile[selected].events) || [],
     local = rawEegLocalAnnotations[selected] || [],
-    all = events.concat(local),
     host = document.getElementById('rawEegAnnotations')
   if (!host) return
-  var samplingRate = Number(
-    (lastDetail && lastDetail.metadata && lastDetail.metadata.sampling_rate_hz) || 0
-  )
-  host.innerHTML = '<strong>标注 / 事件（' + all.length + '）</strong>' +
-    (all.length
-      ? '<div class="event-list-table"><div class="tablewrap"><table><thead><tr><th>序号</th><th>事件时间 (秒)</th><th>事件标签</th><th>时长 (秒)</th><th>采样点</th></tr></thead><tbody>' +
-        all.map(function (event, index) {
-          var onset = Number(event.onset_seconds),
-            duration = Number(event.duration_seconds || 0),
-            sample = event.sample_index == null && Number.isFinite(onset) && samplingRate > 0
-              ? Math.round(onset * samplingRate).toLocaleString()
-              : event.sample_index == null
-              ? '—'
-              : Number(event.sample_index).toLocaleString()
-          return '<tr><td>' + (index + 1) + '</td><td>' +
-            (Number.isFinite(onset) ? onset.toFixed(3) : '—') + '</td><td>' +
-            esc(event.label || '未命名事件') + '</td><td>' +
-            (Number.isFinite(duration) ? duration.toFixed(3) : '—') + '</td><td>' +
-            sample + '</td></tr>'
-        }).join('') + '</tbody></table></div></div>'
-      : '<div class="sub">当前记录没有可显示的内嵌或已关联事件。</div>')
+  host.innerHTML = '<strong>已确认事件 '+events.length+' 条 · 临时标注 '+local.length+' 条（不参与分析）</strong><div class="event-list-table"></div>'
+  eventTable(host.lastElementChild, events.concat(local.map(e=>({...e,source:'临时标注'}))).sort((a,b)=>a.onset_seconds-b.onset_seconds), locateEvent)
   var er =
       (lastAnalysis && lastAnalysis.event_related) ||
       (lastFailureReport &&
@@ -3742,82 +3938,13 @@ window.addEventListener('resize', function () {
   drawRawEeg()
   drawRawEegMarkers()
 })
-const refreshReports = document.getElementById('refreshReports')
-refreshReports.addEventListener('click', loadReports)
-let reportRequest = 0
-async function loadReports () {
-  const request = ++reportRequest
-  const state = document.getElementById('reportState')
-  const list = document.getElementById('reportList')
-  const rows = document.getElementById('reportRows')
-  const count = document.getElementById('reportCount')
-  refreshReports.disabled = true
-  list.hidden = count.hidden = true
-  state.hidden = false
-  state.textContent = '正在加载报告…'
-  reportMsg.textContent = ''
-  document.getElementById('reportExtras').hidden = !(lastAnalysis || lastFailureReport)
-  try {
-    const reports = await api('/api/reports', { cache: 'no-store' })
-    if (request !== reportRequest) return
-    if (!Array.isArray(reports)) throw new Error('报告列表格式异常')
-    count.textContent = reports.length + ' 份'
-    count.hidden = false
-    rows.replaceChildren()
-    if (!reports.length) {
-      state.textContent = '暂无可下载的报告。请先在“数据预处理”中完成一次分析。'
-      return
-    }
-    for (const item of reports.sort((a, b) => b.finished_at - a.finished_at)) {
-      const row = rows.insertRow()
-      const name = row.insertCell()
-      name.textContent = item.name
-      const detail = document.createElement('div')
-      detail.className = 'sub'
-      detail.textContent = '记录 #' + item.file_id + ' · 任务 ' + item.job_id.slice(0, 8)
-      name.append(detail)
-      row.insertCell().textContent = item.derived_version || '未提供'
-      row.insertCell().textContent = new Date(item.finished_at * 1000).toLocaleString('zh-CN')
-      if (!can('report.download')) continue
-      const button = document.createElement('button')
-      button.textContent = '下载 PDF'
-      button.className = 'primary'
-      button.addEventListener('click', () => downloadReport(item, button))
-      row.insertCell().append(button)
-    }
-    state.hidden = true
-    list.hidden = false
-  } catch (error) {
-    if (request === reportRequest) state.textContent = '加载失败，' + error.message + '。请刷新列表重试。'
-  } finally {
-    if (request === reportRequest) refreshReports.disabled = false
-  }
-}
-
-async function downloadReport (item, button) {
-  button.disabled = true
-  button.textContent = '准备中…'
-  reportMsg.textContent = ''
-  try {
-    const response = await fetch('/api/reports/' + encodeURIComponent(item.job_id) + '/pdf', { cache: 'no-store' })
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({}))
-      throw new Error(error.detail || error.error || '请稍后重试')
-    }
-    const pdf = await response.blob()
-    if (pdf.type.split(';')[0] !== 'application/pdf' || !pdf.size) throw new Error('未收到有效的 PDF 文件')
-    const link = document.createElement('a')
-    link.href = URL.createObjectURL(pdf)
-    link.download = '脑电分析报告-' + item.file_id + '-' + item.job_id + '.pdf'
-    link.click()
-    setTimeout(() => URL.revokeObjectURL(link.href), 30000)
-  } catch (error) {
-    showMsg('reportMsg', item.name + ' 下载失败，' + error.message, true)
-  } finally {
-    button.disabled = false
-    button.textContent = '下载 PDF'
-  }
-}
+const reportsUI = createReports({can,esc,user:()=>accountInfo,hasAnalysis:()=>!!(lastAnalysis||lastFailureReport)})
+const loadReports = reportsUI.load
+document.getElementById('resultReportButton').onclick = () => reportsUI.open(selected,analysisByFile[selected]?.jobId)
+document.addEventListener('click', e => {
+  const btn=e.target.closest('[data-generate-file]')
+  if(btn) reportsUI.open(btn.dataset.generateFile)
+})
 
 async function canExport () {
   try {
@@ -3942,8 +4069,8 @@ if (eventDropzone) {
     readEventSourceFile(file)
   })
 }
-rate.addEventListener('input', autoUploadCsv)
-units.addEventListener('input', autoUploadCsv)
+rate.addEventListener('change', autoUploadCsv)
+units.addEventListener('change', autoUploadCsv)
 ;[low, high, notch].forEach(function (input) {
   input.addEventListener('input', function () {
     saveRecordSettings()
@@ -4025,7 +4152,7 @@ Object.assign(window, {
   uploadStrict,
   analyze,
   updateProcessingChecks,
-  saveEvents,
+  manageRecord,
   showAnalysis,
   showAnalysisFailure,
   renderResultDiagnostics,

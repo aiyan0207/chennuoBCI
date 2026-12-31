@@ -176,3 +176,12 @@
     font-size: 15px
   }
 }
+#detailWave { margin-top: 18px; scroll-margin-top: 90px; min-width: 0 }
+.detail-wave-tools, .detail-wave-tools label { display:flex; align-items:center; flex-wrap:wrap; gap:10px; margin:0 }
+.detail-wave-tools select { width:auto; max-width:100% }
+.detail-wave-tools label:last-child { margin-left:auto }
+#dwRange { font-variant-numeric:tabular-nums }
+#dwTime { width:100%; padding:0; margin:16px 0; accent-color:var(--blue) }
+.detail-wave-plot { overflow-x:auto; margin-top:8px }
+#dwCanvas { min-width:620px; width:100% }
+#dwRetry[hidden], #dwCanvas[hidden] { display:none }

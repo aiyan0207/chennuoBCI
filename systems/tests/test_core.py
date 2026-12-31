@@ -16,6 +16,8 @@ def test_mne_format_reader_uses_embedded_rate_and_only_eeg_channels(tmp_path,mon
     f=tmp_path/"recording.edf"; f.write_bytes(b"edf-header-and-signal")
     class FakeRaw:
         ch_names=["C3","Status","C4"]
+        first_samp=100
+        def get_channel_types(self): return ["eeg","stim","eeg"]
         info={"sfreq":256.0,"custom_ref_applied":False}
         def get_data(self,*,picks,units):
             assert units=="uV"
@@ -25,12 +27,14 @@ def test_mne_format_reader_uses_embedded_rate_and_only_eeg_channels(tmp_path,mon
         return FakeRaw()
     fake=types.SimpleNamespace(__version__="1.9-test",
         io=types.SimpleNamespace(read_raw_edf=read_raw),
+        find_events=lambda raw,**kwargs:np.array([[101,0,42]]),
         pick_types=lambda info,**kwargs:np.array([0,2]))
     monkeypatch.setitem(sys.modules,"mne",fake)
     rec=load_recording(f,checksum=hashlib.sha256(b"bundle").hexdigest())
     assert rec.sampling_rate==256 and rec.channels==["C3","C4"]
     assert rec.units==["µV","µV"] and rec.data.shape==(2,3)
     assert rec.checksum==hashlib.sha256(b"bundle").hexdigest()
+    assert rec.trigger_events[0]["onset_seconds"]==1/256 and rec.trigger_events[0]["label"]=="42"
     assert rec.provenance[0]["non_eeg_channels_excluded"]==["Status"]
 def test_quality_marks_unknown_items():
     q=quality_report(recording())

@@ -1,11 +1,12 @@
 const routes = [
-  { name: "admin", pattern: /^#\/admin(?:\/(users|permissions|plans|packages|orders|audit))?$/ },
+  { name: "admin", pattern: /^#\/admin(?:\/(users|permissions|plans|packages|orders|audit|templates))?$/ },
   { name: "overview", pattern: /^#\/(?:home)?$/ },
   { name: "recordings", pattern: /^#\/recordings$/ },
+  { name: "paradigms", pattern: /^#\/paradigms(?:\/(\d+))?$/, fileParam: true },
   { name: "quality", pattern: /^#\/quality$/ },
   { name: "processing", pattern: /^#\/processing$/ },
   { name: "results", pattern: /^#\/results$/ },
-  { name: "reports", pattern: /^#\/reports$/ },
+  { name: "reports", pattern: /^#\/reports(?:\/view\/[a-zA-Z0-9_-]+)?$/ },
   { name: "upload", pattern: /^#\/upload$/ },
   { name: "recording", pattern: /^#\/files\/(\d+)$/, fileParam: true },
   { name: "recordings", pattern: /^#\/projects\/(\d+)$/, projectParam: true },
@@ -17,7 +18,7 @@ export function resolveRoute(hash = window.location.hash || "#/home") {
     const match = hash.match(route.pattern);
     if (match && route.name === "admin") return { name: "admin", tab: match[1] || "users" };
     if (match) return { name: route.name, projectId: route.projectParam ? Number(match[1]) : null,
-      fileId: route.fileParam ? Number(match[1]) : null };
+      fileId: route.fileParam && match[1] ? Number(match[1]) : null };
   }
   return { name: "overview", projectId: null, invalid: true };
 }

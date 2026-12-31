@@ -10,6 +10,11 @@
 !/systems/eeg_analysis/
 !/systems/frontend/
 !/systems/tests/
+!/systems/tools/
+/systems/tools/*
+!/systems/tools/phase0_backup.py
+!/systems/tools/phase0_migrations.py
+!/systems/tools/phase0_samples.py
 
 **/.env*
 **/.venv/

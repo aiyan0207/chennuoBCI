@@ -21,18 +21,77 @@ RESOURCES = {
     "report.read": ("报告导出", ["GET /api/reports"]),
     "report.download": ("报告导出", ["GET /api/reports/{job_id}/pdf"]),
 }
+REPORT_ITEMS = "/api/reports/items"
+ITEM = REPORT_ITEMS + "/{report_id}"
+REPORT_ROUTES = {
+    "report.read": ["GET " + REPORT_ITEMS, "GET " + ITEM],
+    "report.generate": ["GET /api/reports/sources", "GET /api/reports/templates",
+                        "POST /api/reports/preview", "POST " + REPORT_ITEMS, "POST " + ITEM + "/retry"],
+    "report.preview": ["GET " + ITEM + "/preview"],
+    "report.download": ["GET " + ITEM + "/pdf"],
+    "report.chart_download": ["GET " + ITEM + "/charts", "GET " + ITEM + "/charts/{chart_id}"],
+    "report.zip_download": ["GET " + ITEM + "/charts.zip"],
+    "report.delete": ["DELETE " + ITEM],
+    "report.custom_template": [],
+}
 ROUTES = {}
 for code, (_, paths) in RESOURCES.items():
     for key in paths:
         ROUTES.setdefault(key, set()).add(code)
 
 
+LEGACY_ROUTES = ROUTES.copy()
+for code, paths in REPORT_ROUTES.items():
+    for key in paths:
+        ROUTES[key] = {code}
+
+
+EVENT_WRITES = ("POST /api/files/{fid}/events/preview", "POST /api/files/{fid}/events/confirm")
+for key in EVENT_WRITES:
+    ROUTES[key] = {"event.manage"}
+
+PARADIGM_ROUTES = {
+    "GET /api/files/{fid}/paradigms": "quality.read",
+    "POST /api/files/{fid}/paradigms/preview": "quality.read",
+    "POST /api/files/{fid}/paradigms": "event.manage",
+}
+for key, code in PARADIGM_ROUTES.items():
+    ROUTES[key] = {code}
+
+DRAFT_ROUTE = "PUT /api/files/{fid}/paradigms/draft"
+ROUTES[DRAFT_ROUTE] = {"event.manage"}
+RECOGNIZE_ROUTE = "POST /api/files/{fid}/paradigms/recognize"
+ROUTES[RECOGNIZE_ROUTE] = {"event.manage"}
+ASSIGNMENT_ROUTES = {"DELETE /api/uploads/{upload_id}": "recording.upload",
+                     "GET /api/files/{fid}/assignment": "recording.read",
+                     "PUT /api/files/{fid}/assignment": "recording.upload"}
+for key, code in ASSIGNMENT_ROUTES.items():
+    ROUTES[key] = {code}
+
+
+def migrate_event_endpoints(db):
+    for resource in EVENT_WRITES:
+        endpoint = db.execute("INSERT INTO api_endpoints(method,path) VALUES(?,?)",
+                              resource.split(" ", 1)).lastrowid
+        db.execute("INSERT INTO permission_endpoints(permission_code,endpoint_id) VALUES('event.manage',?)",
+                   (endpoint,))
+
+
 def check_routes(app):
     from fastapi.routing import APIRoute
     public = {"GET /", "GET /api/me", "POST /api/register", "POST /api/login", "POST /api/logout"}
-    actual = {method + " " + route.path for route in app.routes
-              if isinstance(route, APIRoute) and not route.path.startswith("/api/admin/")
-              for method in route.methods}
+    # FastAPI may preserve included routers instead of flattening app.routes.
+    def endpoints(routes, prefix=""):
+        for route in routes:
+            if isinstance(route, APIRoute):
+                path = prefix + route.path
+                if not path.startswith("/api/admin/"):
+                    for method in route.methods:
+                        yield method + " " + path
+            elif hasattr(route, "original_router"):
+                context = getattr(route, "include_context", None)
+                yield from endpoints(route.original_router.routes, prefix + getattr(context, "prefix", ""))
+    actual = set(endpoints(app.routes))
     difference = (actual - public) ^ ROUTES.keys()
     if difference:
         raise RuntimeError(f"系统接口登记与业务路由不一致 {sorted(difference)}")
@@ -131,7 +190,7 @@ def migrate_endpoints(db, labels):
     db.execute("UPDATE system_permissions SET name=? WHERE code='analysis.run'", (labels["analysis.run"],))
     db.executemany("INSERT INTO system_permissions(code,name,module,kind) VALUES(?,?,?,'api')",
                    [(key, labels[key], module) for key, (module, _) in FEATURES.items()])
-    for resource, entry_codes in ROUTES.items():
+    for resource, entry_codes in LEGACY_ROUTES.items():
         eid = db.execute("INSERT INTO api_endpoints(method,path) VALUES(?,?)",
                          resource.split(" ", 1)).lastrowid
         linked = entry_codes | {key for key, (_, paths) in FEATURES.items() if resource in paths}

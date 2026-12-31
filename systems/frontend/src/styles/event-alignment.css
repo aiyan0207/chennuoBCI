@@ -1,0 +1,23 @@
+.ev-alignment:not(:empty), .ev-sync-editor {
+  margin: 12px 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  max-height: 330px;
+  overflow: auto;
+}
+.ev-sync-editor[hidden] { display: none }
+.ev-sync-editor summary { cursor: pointer; font-weight: 600; }
+.ev-point {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(110px, 1fr)) auto auto;
+  align-items: center;
+  gap: 12px;
+  margin: 10px 0;
+}
+.ev-point label { margin: 0; }
+.ev-alignment th, .ev-alignment td { white-space: nowrap; }
+.ev-selectable:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+@media(max-width: 640px) {
+  .ev-point { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

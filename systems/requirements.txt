@@ -9,3 +9,10 @@ matplotlib>=3.8
 python-multipart>=0.0.9
 h5py>=3.10
 mffpy>=0.5
+
+docxtpl>=0.20.2
+pypdf>=5
+Jinja2>=3.1.6
+lxml>=5.3
+vosk==0.3.45
+av>=14

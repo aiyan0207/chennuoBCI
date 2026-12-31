@@ -44,7 +44,7 @@ def test_migrate_existing_users(isolated):
             row = db.execute("SELECT * FROM users WHERE id=3").fetchone()
             assert row["role"] == "user" and row["plan"] == "pro"
             assert "analysis.run" in server.user_permissions(db, row)
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 14
 
 
 def legacy_accounts(db, version):
@@ -250,7 +250,7 @@ def test_purchase_grants_plan_once_and_restores_manual_account(clients):
     active = user.get("/api/me").json()
     assert active["effective_plan"] == "pro" and active["role"] == "user"
     assert "role_name" not in active["purchase"]
-    assert set(active["permissions"]) == set(server.PERMISSION_LABELS)
+    assert set(active["permissions"]) == set(server.PERMISSION_LABELS) - set(server.REPORT_ADDITIONS)
     assert user.get("/api/reports").status_code == 200
     assert manager.post(orders, json=dict(body, order_no="test-002")).is_success
     rows = sorted(manager.get(orders).json()["items"], key=lambda x: x["starts_at"])
@@ -313,7 +313,8 @@ def test_system_catalog_is_read_only_and_matches_routes(clients):
     assert catalog["dependencies"]["analysis.run"] == ["analysis.read", "processing.filter"]
     assert items["analysis.export"]["kind"] == "ui"
     assert "POST /api/files/{fid}/analyze" in items["analysis.run"]["resources"]
-    assert len(items["recording.upload"]["resources"]) == 5
+    assert len(items["recording.upload"]["resources"]) == 7
+    assert "PUT /api/files/{fid}/assignment" in items["recording.upload"]["resources"]
     assert not any("/api/admin/" in path for item in items.values() for path in item["resources"])
     assert len(catalog["endpoints"]) == len(webapp.ROUTES)
     for endpoint in catalog["endpoints"]:
@@ -390,8 +391,8 @@ def test_plans_and_independent_validity(clients):
     plans = {p["id"]: p for p in manager.get(PLANS).json()}
     assert set(plans) == {"basic", "pro"}
     assert all(p["builtin"] and p["active"] for p in plans.values())
-    assert set(plans["basic"]["grants"]) == set(server.PERMISSION_LABELS) - {"analysis.run", "analysis.export", "processing.ica", "processing.reference"}
-    assert set(plans["pro"]["grants"]) == set(server.PERMISSION_LABELS)
+    assert set(plans["basic"]["grants"]) == set(server.PERMISSION_LABELS) - set(server.REPORT_ADDITIONS) - {"paradigm.share", "analysis.run", "analysis.export", "processing.ica", "processing.reference"}
+    assert set(plans["pro"]["grants"]) == set(server.PERMISSION_LABELS) - set(server.REPORT_ADDITIONS)
     now = int(time.time())
     fields = dict(NEW, plan="pro", starts_at=now+200, expires_at=now+100)
     assert manager.post(USERS, json=fields).status_code == 422

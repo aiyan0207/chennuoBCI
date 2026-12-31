@@ -47,31 +47,13 @@
             使用下方文件夹入口。CSV 需显式填写采样率和物理单位。最大单次上传 1
             GB。
           </div>
+          <input id="csv" class="visually-hidden" type="file" multiple
+            onchange="updateFileSelection('files')"
+            accept=".csv,.edf,.bdf,.gdf,.vhdr,.eeg,.vmrk,.set,.fdt,.cnt,.fif,.cdt,.lay,.dat,.nwb,.egi,.nxe,.data,.nedf,.ns1,.ns2,.ns3,.ns4,.ns5,.ns6,.snirf,.con" />
+          <input id="mff" class="visually-hidden" type="file" webkitdirectory directory multiple
+            onchange="updateFileSelection('mff')" />
           <div class="formgrid">
-            <!-- <div>
-              <label>EEG 主文件及配套文件</label
-              ><input
-                class="visually-hidden"
-                id="csv"
-                type="file"
-                multiple
-                onchange="updateFileSelection('files')"
-                accept=".csv,.edf,.bdf,.gdf,.vhdr,.eeg,.vmrk,.set,.fdt,.cnt,.fif,.cdt,.lay,.dat,.nwb,.egi,.nxe,.data,.nedf,.ns1,.ns2,.ns3,.ns4,.ns5,.ns6,.snirf,.con"
-              />
-            </div> -->
-            <!-- <div>
-              <label>EGI MFF 文件夹</label
-              ><input
-                class="visually-hidden"
-                id="mff"
-                type="file"
-                webkitdirectory
-                directory
-                multiple
-                onchange="updateFileSelection('mff')"
-              />
-            </div> -->
-             <div>
+            <div>
               <label>显示名称</label><input id="filename" placeholder="可选" />
             </div>
              <div>
@@ -132,13 +114,14 @@
           <span id="uploadProgressBar"></span>
         </div>
         <p id="uploadProgressPercent">0%</p>
+        <button type="button" id="cancelTransfer">取消上传</button>
       </div>
       <div id="uploadComplete" class="upload-complete hidden">
         <div class="complete-mark">✓</div>
         <h2>上传成功</h2>
         <p id="uploadCompleteText">EEG 记录已上传并通过文件校验。</p>
         <div class="upload-complete-actions">
-          <button class="primary" onclick="backToProject()">返回项目</button
+          <button class="primary" id="uploadedDetail" data-permission="recording.read">查看记录并确认事件</button
           ><button class="secondary" onclick="uploadAnother()">继续上传</button>
         </div>
       </div>

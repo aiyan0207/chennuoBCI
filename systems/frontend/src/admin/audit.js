@@ -1,7 +1,7 @@
 import { api } from '../api/client.js'
 import { escape, date, role, status, accountPeriod, table, pager, loadMeta } from './shared.js'
 
-const actions = {
+export const actions = {
   'create-plan': '新增软件版本等级',
   'edit-plan': '修改软件版本等级',
   'delete-plan': '删除软件版本等级',
@@ -58,7 +58,8 @@ export function mountAudit ({ list, form, refresh }) {
       plan(u.plan),
       u.plan_expires_at ? date(u.plan_expires_at) : '长期有效',
       status(u),
-      accountPeriod(u)
+      accountPeriod(u),
+      u.password_reset ? '已重置密码' : ''
     ]
       .filter(Boolean)
       .join(' · ')
@@ -73,7 +74,7 @@ export function mountAudit ({ list, form, refresh }) {
         ? '已撤销全部会话'
         : escape(summary(a.before) + ' → ' + summary(a.after))
     }</td>
-      <td class="admin-wrap">${escape(a.reason)}</td></tr>`
+      <td class="admin-wrap">${escape(a.reason)}<details><summary>${a.result === 'success' ? '成功' : '失败'} · 请求编号</summary>${escape(a.request_id)}</details></td></tr>`
   }
 
   async function load (next = page) {

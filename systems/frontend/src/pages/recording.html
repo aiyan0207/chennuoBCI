@@ -22,7 +22,9 @@
         </div>
       </div>
       <div id="recordMetrics" class="record-metrics"></div>
+      <div id="recordReadWarnings" class="callout warning" hidden></div>
     </section>
+    <div id="assignmentDetail"></div>
 
     <section class="card">
       <div class="record-section-heading">
@@ -38,5 +40,27 @@
         <div id="recordAnnotations" class="record-annotation-list"></div>
       </div>
     </section>
+    <section id="detailWave" class="card" data-permission="processing.read">
+      <div class="record-section-heading">
+        <div><h2>原始脑电波形</h2>
+          <p class="sub">按记录参考显示，未滤波。各通道按当前窗口独立缩放，右侧标注峰峰值。</p>
+        </div>
+      </div>
+      <div class="detail-wave-tools">
+        <label>时窗 <select id="dwSpan"><option value="5">5 秒</option><option value="10" selected>10 秒</option><option value="20">20 秒</option></select></label>
+        <button id="dwPrev">上一窗</button><span id="dwRange"></span><button id="dwNext">下一窗</button>
+        <label>通道 <select id="dwChannels"></select></label>
+      </div>
+      <input type="range" id="dwTime" min="0" max="0" step="any" value="0" aria-label="波形起始时间">
+      <div class="sub" id="dwStatus" role="status"></div>
+      <button id="dwRetry" hidden>重新读取</button>
+      <div class="detail-wave-plot"><canvas id="dwCanvas" aria-label="各通道原始脑电时间序列" hidden></canvas></div>
+    </section>
+    <section class="card" data-permission="quality.read" id="detailScreen" hidden>
+      <h2>导入初筛</h2>
+      <div id="detailEvidence"></div>
+    </section>
+    <div id="detailEventManager"></div>
+    <div id="recordTasks" style="margin-top:18px"></div>
   </div>
 </section>

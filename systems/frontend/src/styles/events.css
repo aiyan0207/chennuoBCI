@@ -1,0 +1,13 @@
+.ev-options,.ev-labels,.ev-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:12px 0}
+.ev-options label,.ev-labels label{display:inline-flex;align-items:center;gap:6px;margin:0;overflow-wrap:anywhere}
+.ev-options input[type=checkbox],.ev-labels input[type=checkbox]{width:16px;height:16px;margin:0}
+.ev-labels{max-height:140px;overflow:auto}
+#evCandidate,#evPreviewList,#detailEvents{overflow:auto;max-height:420px}
+#evHistory{overflow-wrap:anywhere}
+
+#eventAssociationPanel{scroll-margin-top:90px}
+#processingEvents,#eventListTable,#recordAnnotations,#evCandidate,#evPreviewList{display:block;max-height:360px;overflow:auto}
+:is(#processingEvents,#eventListTable,#recordAnnotations,#evCandidate,#evPreviewList) select{width:auto;max-width:100%;margin:8px 8px 0 0}
+#processingEvents tr[title]:hover{background:#f2edff}
+#recordAnnotationSource button,#eventInfo button{margin-left:10px}
+#epochInputs.hidden,#evRevoke[hidden]{display:none}

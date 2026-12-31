@@ -44,6 +44,7 @@ def _account_view(db, row):
     current = purchases.apply_purchase(db, dict(row))
     plan_id = storage.effective_plan(current)
     return {**dict(row), "effective_plan": plan_id,
+            "entitlement": current.get("entitlement"),
             "account_state": storage.account_state(row),
             "purchase": current.get("purchase"), "permissions": storage.user_permissions(db, current, plan_id=plan_id)}
 
@@ -124,7 +125,7 @@ class CreatePermission(Operation):
 
 
 class EditPermission(CreatePermission, Change):
-    pass
+    impact_token: str | None = Field(default=None, max_length=64)
 
 
 class ChangeStatus(Change):
@@ -199,10 +200,42 @@ def _version(row):
 
 PLAN_SELECT = """SELECT id, name, code, active, revision, builtin,
     (SELECT json_group_array(permission_code) FROM plan_permissions WHERE plan_id=software_plans.id) AS grants,
+    (SELECT count(*) FROM report_template_plans WHERE plan_id=software_plans.id) AS template_count,
     (SELECT count(*) FROM users WHERE plan=software_plans.id) AS user_count,
     (SELECT count(*) FROM packages WHERE plan=software_plans.id) AS package_count,
     (SELECT count(*) FROM purchase_orders WHERE plan=software_plans.id) AS order_count
     FROM software_plans"""
+
+
+def _plan_impact(db):
+    """Aggregate by effective version, including basic fallback and purchased seats."""
+    now = time.time()
+    impacts = {}
+
+    def counts(key):
+        return impacts.setdefault(key, dict(effective_users=0, current_orders=0, future_orders=0))
+
+    for key, total in db.execute("""
+        SELECT coalesce((SELECT plan FROM purchase_orders o WHERE o.user_id=u.id
+               AND refunded_at IS NULL AND starts_at<=? AND expires_at>?
+               ORDER BY starts_at DESC LIMIT 1),
+               CASE WHEN plan_expires_at<=? THEN 'basic' ELSE u.plan END) AS actual, count(*)
+        FROM users u WHERE role='user' AND status='active'
+            AND (starts_at IS NULL OR starts_at<=?) AND (expires_at IS NULL OR expires_at>?)
+        GROUP BY actual""", (now,) * 5):
+        counts(key)["effective_users"] = total
+    for key, active, future in db.execute("""
+        SELECT plan, sum(starts_at<=?), sum(starts_at>?) FROM purchase_orders
+        WHERE refunded_at IS NULL AND expires_at>? GROUP BY plan""", (now,) * 3):
+        counts(key).update(current_orders=active, future_orders=future)
+    return counts
+
+
+def _preview(row, counts):
+    plan = _version(row)
+    plan.update(counts(plan["id"]))
+    plan["impact_token"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    return plan
 
 
 def _plan_grants(grants):
@@ -230,11 +263,15 @@ def _change_plan(request, plan_id, action, body):
             before = _version(existing)
             if before["revision"] != body.revision:
                 raise HTTPException(409, "软件版本等级已变更，请刷新后重试")
+            if action == "edit-plan" and body.impact_token is not None:
+                current = _preview(existing, _plan_impact(db))
+                if body.impact_token != current["impact_token"]:
+                    raise HTTPException(409, "版本影响范围已变更，请重新核对")
         if action == "delete-plan":
             if before["builtin"]:
                 raise HTTPException(403, "内置软件版本等级不可删除")
-            if before["user_count"] or before["package_count"] or before["order_count"]:
-                raise HTTPException(409, "该版本仍关联账号、套餐或购买记录，无法删除")
+            if any(before[k] for k in ("user_count", "package_count", "order_count", "template_count")):
+                raise HTTPException(409, "该版本仍关联账号、套餐、购买记录或报告模板，无法删除")
             db.execute("DELETE FROM software_plans WHERE id=?", (plan_id,))
             after = {}
         else:
@@ -318,6 +355,19 @@ def register_admin(app, current_user):
             db.execute("BEGIN")
             row = _user(db, user_id)
             user = _account_view(db, row)
+            user["references"] = dict(db.execute("""SELECT
+                (SELECT count(*) FROM files WHERE owner=?) AS recordings,
+                (SELECT count(*) FROM report_snapshots WHERE owner=?) AS snapshots,
+                (SELECT count(*) FROM reports WHERE owner_id=?) AS reports,
+                (SELECT count(*) FROM purchase_orders WHERE user_id=?) AS orders""",
+                (user_id,) * 4).fetchone())
+            user["recent_orders"] = [dict(r) for r in db.execute("""SELECT order_no,
+                package_name, starts_at, expires_at, refunded_at FROM purchase_orders
+                WHERE user_id=? ORDER BY starts_at DESC, id DESC LIMIT 10""", (user_id,))]
+            user["recent_actions"] = [dict(r) for r in db.execute("""SELECT created_at,actor,action,reason
+                FROM admin_audit WHERE target_id=? AND action IN ('create-user','edit-user',
+                'status','plan','revoke-sessions','bootstrap','create-order','refund-order')
+                ORDER BY id DESC LIMIT 10""", (user_id,))]
         return user
 
     @router.post("/users", status_code=201)
@@ -360,7 +410,9 @@ def register_admin(app, current_user):
     @router.get("/plans")
     def plans():
         with closing(storage.connect()) as db:
-            return [_version(row) for row in db.execute(PLAN_SELECT + " ORDER BY builtin DESC, rowid")]
+            db.execute("BEGIN")
+            counts = _plan_impact(db)
+            return [_preview(row, counts) for row in db.execute(PLAN_SELECT + " ORDER BY builtin DESC, rowid")]
 
     @router.post("/plans", status_code=201)
     def create_plan(request: Request, body: CreatePermission):

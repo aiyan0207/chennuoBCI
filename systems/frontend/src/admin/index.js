@@ -3,6 +3,7 @@ import { renderPurchases } from '../purchases.js'
 import { mountAudit } from './audit.js'
 import { mountPermissions } from './permissions.js'
 import { mountPlans } from './plans.js'
+import { mountTemplates } from './templates.js'
 import { mountUsers } from './users.js'
 
 const tabs = {
@@ -11,6 +12,7 @@ const tabs = {
   packages: '套餐管理',
   orders: '购买记录',
   plans: '软件版本等级',
+  templates: '报告模板',
   audit: '操作日志'
 }
 
@@ -20,7 +22,7 @@ const hints = {
   permissions:
     '按模块查看接口、依赖关系和各版本配置。请在软件版本等级中调整功能。界面操作仅控制按钮显示。',
   plans:
-    '勾选每个版本允许的功能。修改版本将同步影响已分配用户和购买该版本的用户。'
+    '勾选每个版本允许的功能。自定义报告模板还需在「报告模板」中选择授权版本。修改版本将同步影响已分配用户和购买该版本的用户。'
 }
 
 export function renderAdmin (tab, me) {
@@ -28,6 +30,7 @@ export function renderAdmin (tab, me) {
   if (me.role !== 'admin') return
   const users = tab === 'users'
   const versions = tab === 'plans'
+  const templates = tab === 'templates'
   const subject = users ? '用户' : '软件版本等级'
   host.innerHTML = `<div class="pagehead"><h1>管理后台</h1><a href="#/home">返回分析工作区</a></div>
     <div class="admin-shell"><nav class="card admin-nav" aria-label="后台导航">
@@ -44,14 +47,14 @@ export function renderAdmin (tab, me) {
       tabs[tab]
     }</h2><div class="admin-inline"><button data-refresh>刷新</button>
     ${
-      users || versions
+      templates ? '<button class="primary" data-add disabled>上传模板</button>' : users || versions
         ? `<button class="primary" data-add disabled>新增${subject}</button>`
         : ''
     }</div></div>
     <div class="admin-flash" role="status"></div>
     ${hints[tab] ? `<p class="admin-note">${hints[tab]}</p>` : ''}
     ${
-      tab === 'plans' || tab === 'permissions'
+      versions || templates || tab === 'permissions'
         ? ''
         : `<form class="admin-filters"><input aria-label="搜索" name="q" maxlength="128" placeholder="${
             users ? '搜索用户名或编号' : '搜索操作者、目标或原因'
@@ -66,7 +69,7 @@ export function renderAdmin (tab, me) {
     }
     <div data-list aria-live="polite"></div></section></div>
     ${
-      users || versions ? '<dialog aria-labelledby="adminTitle"></dialog>' : ''
+      users || versions || templates ? '<dialog aria-labelledby="adminTitle"></dialog>' : ''
     }`
   if (tab === 'packages' || tab === 'orders') {
     const main = host.querySelector('.admin-main')
@@ -88,6 +91,7 @@ export function renderAdmin (tab, me) {
   }
   if (tab === 'users') return mountUsers(ctx)
   if (tab === 'plans') return mountPlans(ctx)
+  if (templates) return mountTemplates(ctx)
   if (tab === 'permissions') return mountPermissions(ctx)
   if (tab === 'audit') return mountAudit(ctx)
 }

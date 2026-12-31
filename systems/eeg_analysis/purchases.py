@@ -1,6 +1,8 @@
 """Administrator-confirmed purchases. All times are UTC Unix seconds."""
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -58,6 +60,12 @@ def migrate_package_plans(db):
     db.execute("DROP TABLE packages_v4")
 
 
+def _manual(row, at):
+    if row["plan_expires_at"] is not None and row["plan_expires_at"] <= at:
+        return "basic"
+    return row["plan"]
+
+
 def apply_purchase(db, row):
     if row["role"] != "user":
         return row
@@ -66,10 +74,25 @@ def apply_purchase(db, row):
         o.starts_at,o.expires_at FROM purchase_orders o
         WHERE o.user_id=? AND o.refunded_at IS NULL AND o.starts_at<=? AND o.expires_at>?
         ORDER BY o.starts_at DESC LIMIT 1""", (row["id"], now, now)).fetchone()
-    if not active:
-        return row
-    return {**row, "plan": active["plan"], "plan_expires_at": active["expires_at"],
-            "purchase": {k: active[k] for k in ("order_no", "package_name", "starts_at", "expires_at")}}
+    scheduled = db.execute("""SELECT plan,starts_at,expires_at FROM purchase_orders
+        WHERE user_id=? AND refunded_at IS NULL AND starts_at>? ORDER BY starts_at LIMIT 1""",
+        (row["id"], now)).fetchone()
+    source = "purchase" if active else ("manual" if _manual(row, now) != "basic" else "basic")
+    changes = [row["expires_at"], scheduled and scheduled["starts_at"]]
+    if active:
+        changes.append(active["expires_at"])
+    elif source == "manual":
+        changes.append(row["plan_expires_at"])
+    change = min((t for t in changes if t is not None and t > now), default=None)
+    next_plan = None
+    if change is not None and change != row["expires_at"]:
+        next_plan = scheduled["plan"] if scheduled and scheduled["starts_at"] == change else _manual(row, change)
+    result = {**row, "entitlement": {"source": source, "next_change_at": change, "next_plan": next_plan,
+              "account_expires_at": row["expires_at"], "scheduled": dict(scheduled) if scheduled else None}}
+    if active:
+        result.update(plan=active["plan"], plan_expires_at=active["expires_at"],
+                      purchase={k: active[k] for k in ("order_no", "package_name", "starts_at", "expires_at")})
+    return result
 
 
 Identifier = Annotated[int, Field(gt=0, le=2**63-1)]
@@ -93,16 +116,26 @@ class PackageStatus(Operation):
     active: bool
 
 
-class PaidOrder(Operation):
+class OrderPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
     order_no: Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[^\s\p{Cc}]+$")]
     user_id: Identifier
     package_id: Identifier
     paid_at: float = Field(gt=0, allow_inf_nan=False)
 
 
+class Refund(Operation):
+    preview_id: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+
+class PaidOrder(OrderPreview, Refund):
+    pass
+
+
 PACKAGE_SELECT = """SELECT p.*,v.active AS plan_active,p.price_cents/100.0 AS price FROM packages p
                     JOIN software_plans v ON v.id=p.plan"""
-ORDER_SELECT = """SELECT o.*,o.price_cents/100.0 AS price,u.username FROM purchase_orders o JOIN users u ON u.id=o.user_id"""
+ORDER_SELECT = """SELECT o.*,o.price_cents/100.0 AS price,u.username,u.expires_at AS account_expires_at,
+    u.starts_at AS account_starts_at,u.status AS account_status FROM purchase_orders o JOIN users u ON u.id=o.user_id"""
 
 
 def _package(row):
@@ -122,7 +155,26 @@ def _order(row, now):
         status = "scheduled"
     else:
         status = "active"
-    return {**dict(row), "status": status}
+    account = {"status": row["account_status"], "starts_at": row["account_starts_at"],
+               "expires_at": row["account_expires_at"]}
+    return {**dict(row), "status": status, "account_state": storage.account_state(account),
+            "unusable": _unusable(row["starts_at"], row["expires_at"], account["expires_at"])}
+
+
+def _unusable(start, end, cutoff):
+    if cutoff is not None and cutoff < end:
+        return {"starts_at": max(start, cutoff), "expires_at": end}
+    return None
+
+
+def _preview(data):
+    raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    return {**data, "preview_id": hashlib.sha256(raw).hexdigest()}
+
+
+def _verify_preview(body, current):
+    if body.preview_id is not None and body.preview_id != current["preview_id"]:
+        raise HTTPException(409, "授权或订单已变更，请重新核对试算结果后确认")
 
 
 def _audit_change(db, request, action, reason, before, after):
@@ -135,16 +187,16 @@ def _audit_change(db, request, action, reason, before, after):
     _audit(db, request.state.account, target, name, action, reason, before, after)
 
 
-def _confirm(db, request, body):
+def _estimate(db, body):
     now = time.time()
     old = db.execute(ORDER_SELECT+" WHERE o.order_no=?", (body.order_no,)).fetchone()
     if old:
         if any(old[key] != getattr(body, key) for key in ("user_id", "package_id", "paid_at")):
             raise HTTPException(409, "订单号已存在且付款信息不一致，请核对原订单")
-        return {**_order(old, now), "duplicate": True}
+        return _preview({**_order(old, now), "duplicate": True})
     if body.paid_at > now:
         raise HTTPException(422, "付款时间不能晚于当前时间")
-    user = db.execute("SELECT role,status,starts_at,expires_at FROM users WHERE id=?", (body.user_id,)).fetchone()
+    user = db.execute("SELECT role,status,starts_at,expires_at,revision FROM users WHERE id=?", (body.user_id,)).fetchone()
     if not user or user["role"] != "user" or storage.account_state(user) != "active":
         raise HTTPException(409, "只能为已启用的客户开通套餐")
     package = _package(db.execute(PACKAGE_SELECT+" WHERE p.id=?", (body.package_id,)).fetchone())
@@ -158,13 +210,42 @@ def _confirm(db, request, body):
     end = start + package["days"] * 86400
     if end >= 253402300800:
         raise HTTPException(422, "累计有效期超出支持范围")
+    return _preview({
+        **body.model_dump(include={"order_no", "user_id", "package_id", "paid_at"}),
+        "user_revision": user["revision"], "package_revision": package["revision"],
+        "plan_revision": db.execute("SELECT revision FROM software_plans WHERE id=?", (package["plan"],)).fetchone()[0],
+        "package_name": package["name"], "plan": package["plan"], "price_cents": package["price_cents"],
+        "price": package["price"], "starts_at": start, "expires_at": end,
+        "status": "expired" if end <= now else "scheduled" if start > now else "active",
+        "previous_end": tail, "gap": {"starts_at": tail, "expires_at": start} if tail and start > tail else None,
+        "account_expires_at": user["expires_at"], "unusable": _unusable(start, end, user["expires_at"]),
+        "duplicate": False,
+    })
+
+
+def _confirm(db, request, body):
+    estimate = _estimate(db, body)
+    if estimate["duplicate"]:
+        return estimate
+    _verify_preview(body, estimate)
     oid = db.execute("""INSERT INTO purchase_orders
         (order_no,user_id,package_id,package_name,plan,price_cents,paid_at,starts_at,expires_at)
-        VALUES (?,?,?,?,?,?,?,?,?)""", (body.order_no, body.user_id, body.package_id, package["name"],
-        package["plan"], package["price_cents"], body.paid_at, start, end)).lastrowid
-    after = _order(db.execute(ORDER_SELECT+" WHERE o.id=?", (oid,)).fetchone(), now)
+        VALUES (:order_no,:user_id,:package_id,:package_name,:plan,:price_cents,:paid_at,:starts_at,:expires_at)""",
+        estimate).lastrowid
+    after = _order(db.execute(ORDER_SELECT+" WHERE o.id=?", (oid,)).fetchone(), time.time())
     _audit_change(db, request, "create-order", body.reason, {}, after)
     return {**after, "duplicate": False}
+
+
+def _refund_preview(db, order):
+    user = db.execute("SELECT plan,plan_expires_at,revision FROM users WHERE id=?", (order["user_id"],)).fetchone()
+    following = db.execute("""SELECT plan,starts_at,expires_at FROM purchase_orders
+        WHERE user_id=? AND refunded_at IS NULL AND starts_at>=? ORDER BY starts_at LIMIT 1""",
+        (order["user_id"], order["expires_at"])).fetchone()
+    at = max(time.time(), order["starts_at"])
+    return _preview({"order": order, "user_revision": user["revision"],
+                     "fallback_plan": _manual(user, at), "manual_expires_at": user["plan_expires_at"],
+                     "following": dict(following) if following else None})
 
 
 def register_routes(router):
@@ -217,6 +298,12 @@ def register_routes(router):
             rows = db.execute(ORDER_SELECT+where+" ORDER BY o.id DESC LIMIT 15 OFFSET ?", (*args, (page-1)*15))
             return {"items": [_order(row, now) for row in rows], "total": total}
 
+    @router.post("/orders/preview")
+    def preview_order(body: OrderPreview):
+        with closing(storage.connect()) as db:
+            db.execute("BEGIN")
+            return _estimate(db, body)
+
     @router.post("/orders", status_code=201)
     def confirm(request: Request, response: Response, body: PaidOrder):
         with closing(storage.connect()) as db, db:
@@ -226,14 +313,21 @@ def register_routes(router):
                 response.status_code = 200
             return result
 
+    @router.post("/orders/{id}/refund-preview")
+    def preview_refund(id: RouteId):
+        with closing(storage.connect()) as db:
+            db.execute("BEGIN")
+            return _refund_preview(db, _order(db.execute(ORDER_SELECT+" WHERE o.id=?", (id,)).fetchone(), time.time()))
+
     @router.post("/orders/{id}/refund")
-    def refund(request: Request, id: RouteId, body: Operation):
+    def refund(request: Request, id: RouteId, body: Refund):
         with closing(storage.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
             before = _order(db.execute(ORDER_SELECT+" WHERE o.id=?", (id,)).fetchone(), now)
             if before["refunded_at"] is not None:
                 return before
+            _verify_preview(body, _refund_preview(db, before))
             db.execute("UPDATE purchase_orders SET refunded_at=? WHERE id=?", (now, id))
             after = _order(db.execute(ORDER_SELECT+" WHERE o.id=?", (id,)).fetchone(), now)
             _audit_change(db, request, "refund-order", body.reason, before, after)

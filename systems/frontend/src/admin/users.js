@@ -1,4 +1,5 @@
 import { api } from '../api/client.js'
+import { actions } from './audit.js'
 import {
   escape,
   date,
@@ -20,11 +21,12 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
   let plan = id => id
   let labels = codes => codes.join('、') || '无'
 
+  const source = u => ({ purchase: '购买订单', manual: '手动配置', basic: '默认版本' }[u.entitlement?.source] || role(u))
   function userRow (u) {
-    return `<tr><td class="admin-wrap"><strong>${escape(
+    return `<tr><td class="admin-wrap"><button data-action="detail" data-id="${u.id}"><strong>${escape(
       u.username
-    )}</strong><div class="sub">#${u.id} · ${role(u)}</div></td>
-      <td class="admin-wrap">${escape(plan(u.effective_plan))}${
+    )}</strong></button><div class="sub">#${u.id} · ${role(u)}</div></td>
+      <td class="admin-wrap">${escape(plan(u.effective_plan))}<div class="sub">${source(u)} · ${expiry(u)}</div>${
       u.purchase
         ? '<div class="sub">' + escape(u.purchase.package_name) + '</div>'
         : ''
@@ -72,7 +74,7 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
       if (!items.length && page > 1) return load(1)
       list.innerHTML = items.length
         ? table(
-            ['账号', '软件版本等级', '账号有效期', '状态', '最后登录', '操作'],
+            ['账号', '软件版本等级与来源', '账号有效期（本地）', '状态', '最后登录', '操作'],
             items.map(userRow).join('')
           ) + pager(total, page)
         : '<div class="admin-empty">暂无匹配记录</div>'
@@ -125,9 +127,15 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
           ['用户名', u.username],
           ['编号', '#' + u.id],
           ['系统身份', role(u)],
-          ['状态', status(u)],
+          ['状态', ({ pending: '待生效', expired: '已到期' }[u.account_state] || status(u))],
+          ['授权来源', source(u)],
+          ['手动版本', plan(u.plan)],
           ['软件版本等级', plan(u.effective_plan)],
           ['软件版本或套餐有效期', expiry(u)],
+          ...(u.entitlement?.next_change_at
+            ? [['下次变更', date(u.entitlement.next_change_at) + ' · ' +
+                (u.entitlement.next_plan ? plan(u.entitlement.next_plan) : '账号到期')]]
+            : []),
           ['账号有效期', accountPeriod(u)],
           ...(u.purchase
             ? [
@@ -137,15 +145,28 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
               ]
             : []),
           ['注册时间', date(u.created_at)],
-          ['最后登录', date(u.last_login_at)],
-          ['开放功能', labels(u.permissions)]
+          ['最后登录', date(u.last_login_at)]
         ]
+        const orders = u.recent_orders.map(o =>
+          `<p>${escape(o.package_name)} · ${escape(o.order_no)}<br>${date(o.starts_at)} 至 ${date(o.expires_at)}${o.refunded_at ? '（已退款）' : ''}</p>`).join('')
+        const history = u.recent_actions.map(a =>
+          `<p>${date(a.created_at)} · ${escape(a.actor)} · ${escape(actions[a.action] || a.action)}<br>${escape(a.reason)}</p>`).join('')
         info.innerHTML =
-          '<dl>' +
+          `<div class="admin-inline">${['账号信息','有效权限','购买时间线','操作记录'].map((label,i) =>
+            `<button data-tab="${i}" aria-pressed="${i === 0}">${label}</button>`).join('')}</div><div data-pane><dl>` +
           fields
             .map(([k, v]) => `<dt>${k}</dt><dd>${escape(v)}</dd>`)
             .join('') +
-          '</dl>'
+          `</dl></div>
+          <div data-pane hidden><p>${u.account_state === 'active' ? '当前可用' : '账号暂不可用'} · ${escape(labels(u.permissions))}</p>
+          <p>版本配置 · ${escape(labels(plans.find(p => p.id === u.effective_plan)?.grants || []))}</p></div>
+          <div data-pane hidden>最近 10 笔（本地时间）${orders || '<p>暂无购买记录</p>'}</div>
+          <div data-pane hidden>最近 10 项${history || '<p>暂无操作记录</p>'}</div>`
+        const tabs = info.querySelectorAll('[data-tab]')
+        for (const tab of tabs) tab.onclick = () => {
+          tabs.forEach(t => t.setAttribute('aria-pressed', String(t === tab)))
+          info.querySelectorAll('[data-pane]').forEach((p, i) => { p.hidden = i !== Number(tab.dataset.tab) })
+        }
         if (u.role === 'admin' || u.status === 'deleted') return
         info.insertAdjacentHTML(
           'beforeend',
@@ -159,14 +180,14 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
               : ''
           }</div>`
         )
-        for (const b of info.querySelectorAll('button'))
+        for (const b of info.querySelectorAll('button[data-action]'))
           b.onclick = () => open(b.dataset.action, id)
         return
       }
       const editing = action === 'edit' || action === 'create'
       const deleting = action === 'delete'
       const message = deleting
-        ? '删除后立即撤销全部会话，保留用户名和历史数据。此操作无法在页面撤销。'
+        ? `关联 ${u.references.recordings} 条脑电、${u.references.snapshots} 个分析快照、${u.references.reports} 份报告、${u.references.orders} 笔订单。删除后撤销全部会话，保留用户名和历史数据，不退款。此操作无法在页面撤销。`
         : action === 'status'
         ? active
           ? '立即撤销全部会话，保留历史数据。'
@@ -176,11 +197,12 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
         ${
           editing
             ? `<label>用户名<input name="username" minlength="3" maxlength="128" required placeholder="3 至 128 个字符"></label>
+          ${id ? '<details><summary>重置密码</summary>' : ''}
           <label>${
             id ? '重置密码（留空不修改）' : '初始密码'
           }<input type="password" name="password" autocomplete="new-password" minlength="8" maxlength="256" ${
                   id ? '' : 'required'
-                } placeholder="8 至 256 个字符"></label>
+                } placeholder="8 至 256 个字符"></label>${id ? '</details><p class="admin-note">修改用户名、密码或账号有效期将撤销全部会话。</p>' : ''}
           <label>手动设置的软件版本等级<select name="plan" required></select></label>
           <label data-expiry>版本到期时间（本地时间，留空长期有效）<input type="datetime-local" name="expiry" step="1"></label>
           <fieldset><legend>账号有效期（本地时间）</legend>
@@ -251,7 +273,7 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
             (u.purchase
               ? '正在使用套餐「' +
                 u.purchase.package_name +
-                '」。按当前手动配置可用功能为'
+                '」。手动版本调整将在购买授权结束后按实际期限生效。手动配置功能为'
               : u.status === 'disabled'
               ? '恢复账号后可用功能为'
               : '该版本开放的功能为') +
@@ -274,7 +296,8 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
         if (editing) {
           body.username = el.username.value.trim()
           for (const key of ['starts_at', 'expires_at']) {
-            body[key] = el[key].value ? Date.parse(el[key].value) / 1000 : null
+            body[key] = id && el[key].value === localDate(u[key])
+              ? u[key] : el[key].value ? Date.parse(el[key].value) / 1000 : null
           }
           if (
             body.starts_at != null &&
@@ -309,6 +332,7 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
           }
         }
         const controls = dialog.querySelectorAll('button,input,textarea,select')
+        const enabled = [...controls].filter(b => !b.disabled)
         controls.forEach(b => {
           b.disabled = true
         })
@@ -329,8 +353,15 @@ export function mountUsers ({ list, form, dialog, flash, add, refresh }) {
           else form.reset()
         } catch (err) {
           error.textContent = err.message
+          if (id && err.message.includes('已变更')) {
+            const reload = document.createElement('button')
+            reload.type = 'button'
+            reload.textContent = '放弃修改并查看最新账号'
+            reload.onclick = () => open('detail', id)
+            error.append(reload)
+          }
         } finally {
-          controls.forEach(b => {
+          enabled.forEach(b => {
             b.disabled = false
           })
           dialog.oncancel = null

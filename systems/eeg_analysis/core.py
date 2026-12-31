@@ -10,6 +10,8 @@ import numpy as np
 class EEGError(ValueError):
     """Invalid input or unmet analysis precondition."""
 
+VOLTAGE_TO_UV = {"uv": 1., "µv": 1., "μv": 1., "mv": 1e3, "v": 1e6}
+
 @dataclass
 class Recording:
     data: np.ndarray
@@ -27,6 +29,11 @@ class Recording:
     annotation_labels: list[str] = field(default_factory=list)
     channel_positions: dict[str, list[float]] = field(default_factory=dict)
     embedded_events: list[dict[str, Any]] = field(default_factory=list)
+    trigger_events: list[dict[str, Any]] = field(default_factory=list)
+    event_errors: list[str] = field(default_factory=list)
+    auxiliary_channels: list[dict[str, str]] = field(default_factory=list)
+    original_units: list[str] = field(default_factory=list)
+    read_warnings: list[str] = field(default_factory=list)
     def __post_init__(self):
         self.data = np.asarray(self.data, dtype=float)
         if self.data.ndim != 2 or not self.data.size:
@@ -37,42 +44,80 @@ class Recording:
             raise EEGError("通道名、单位数量必须与信号通道数一致")
         if not np.isfinite(self.data).all():
             raise EEGError("信号包含 NaN/Inf；请显式清理后重新导入")
-        if len(set(self.channels)) != len(self.channels):
+        if any(not isinstance(c,str) or not c.strip() for c in self.channels):
+            raise EEGError("通道名不能为空")
+        if len({c.strip().casefold() for c in self.channels}) != len(self.channels):
             raise EEGError("通道名重复；请先显式修正映射")
     @property
     def duration(self): return self.data.shape[1] / self.sampling_rate
+    @property
+    def voltage_units_confirmed(self):
+        return all(str(u).strip().lower() in VOLTAGE_TO_UV for u in self.units)
     def metadata(self):
+        warnings = list(self.read_warnings)
+        if not self.voltage_units_confirmed:
+            warnings.append("电压单位未确认，保留原值，不能进行绝对幅值检查及电压预处理")
+        if self.reference == "unknown":
+            warnings.append("原始参考方式未知，请核对采集设置")
         return {"source":self.source,"checksum_sha256":self.checksum,"sampling_rate_hz":self.sampling_rate,
+                "format":Path(self.source).suffix.lstrip(".").upper(),
+                "read_warnings":warnings, "original_units":self.original_units or self.units,
+                "voltage_units_confirmed":self.voltage_units_confirmed,
+                "time_axis":{"start_seconds":0, "last_sample_seconds":(self.data.shape[1]-1)/self.sampling_rate,
+                             "end_exclusive_seconds":self.duration,"step_seconds":1/self.sampling_rate},
                 "channels":self.channels,"units":self.units,"reference":self.reference,
                 "samples":self.data.shape[1],"duration_seconds":self.duration,"version":self.version,
                 "provenance":self.provenance,"simulated":self.simulated,"recorded_at":self.recorded_at,
                 "montage":self.montage,"annotation_labels":self.annotation_labels,
-                "channel_positions":self.channel_positions,"embedded_event_count":len(self.embedded_events)}
+                "channel_positions":self.channel_positions,"embedded_event_count":len(self.embedded_events),
+                "trigger_event_count":len(self.trigger_events),"event_errors":self.event_errors,
+                "auxiliary_channels":self.auxiliary_channels,"total_channels":len(self.channels)+len(self.auxiliary_channels)}
 
 def load_csv(path, *, sampling_rate: float, units: str, delimiter=",", time_column=None):
     """Load header-row CSV; sampling rate and units must be explicitly supplied."""
     p=Path(path)
-    if not p.is_file(): raise EEGError(f"文件不存在: {p}")
-    if not units.strip(): raise EEGError("必须显式指定物理单位；不根据文件内容推断")
-    raw=p.read_bytes()
+    if not p.is_file(): raise EEGError(f"文件不存在: {p.name}")
+    if not isinstance(units,str) or not units.strip(): raise EEGError("必须显式指定物理单位；不根据文件内容推断")
+    if not np.isfinite(sampling_rate) or sampling_rate<=0:
+        raise EEGError("CSV 采样率必须为正数 Hz")
+    with p.open("rb") as f:
+        checksum=hashlib.file_digest(f,"sha256").hexdigest()
     try:
         with p.open("r",newline="",encoding="utf-8-sig") as f:
-            reader=csv.DictReader(f,delimiter=delimiter)
-            if not reader.fieldnames: raise EEGError("CSV 必须包含列名行")
-            fields=[x for x in reader.fieldnames if x != time_column]
-            rows=list(reader)
+            reader=csv.reader(f,delimiter=delimiter,strict=True)
+            headers=[name.strip() for name in next(reader,[])]
+            if not headers or not all(headers): raise EEGError("CSV 第 1 行必须包含完整列名")
+            if len({c.casefold() for c in headers})!=len(headers): raise EEGError("CSV 第 1 行列名重复")
+            if time_column is not None and time_column not in headers: raise EEGError("CSV 缺少指定时间戳列")
+            fields=[x for x in headers if x != time_column]
+            rows=[]
+            times=[]
+            for row in reader:
+                if len(row)!=len(headers):
+                    raise EEGError(f"CSV 第 {reader.line_num} 行有 {len(row)} 列，预期 {len(headers)} 列")
+                samples=[]
+                for name,cell in zip(headers,row):
+                    try:
+                        number=float(cell)
+                    except ValueError as exc:
+                        raise EEGError(f"CSV 第 {reader.line_num} 行「{name}」为空或不是数字") from exc
+                    if not np.isfinite(number):
+                        raise EEGError(f"CSV 第 {reader.line_num} 行「{name}」包含 NaN/Inf")
+                    if name==time_column:
+                        times.append(number)
+                    else:
+                        samples.append(number)
+                rows.append(samples)
             if not fields or not rows: raise EEGError("CSV 没有有效信号列或样本")
-            matrix=np.array([[float(row[k]) for k in fields] for row in rows],dtype=float)
-    except (UnicodeError,csv.Error,KeyError,ValueError) as exc:
-        raise EEGError(f"CSV 内容无法解析为数值信号: {exc}") from exc
-    if not np.isfinite(matrix).all(): raise EEGError("CSV 包含 NaN/Inf；请显式清理后重新导入")
+            matrix=np.asarray(rows,dtype=float)
+    except (UnicodeError,csv.Error) as exc:
+        raise EEGError("请检查 CSV 的 UTF-8 编码、引号与分隔符") from exc
     if time_column:
-        try: t=np.array([float(row[time_column]) for row in rows])
-        except (KeyError,ValueError) as exc: raise EEGError("时间戳列无效") from exc
+        t=np.array(times)
         if len(t)>1 and (np.diff(t)<=0).any(): raise EEGError("时间戳必须严格递增")
         if len(t)>1 and not np.allclose(np.diff(t),1/sampling_rate,rtol=1e-3,atol=1e-9):
             raise EEGError("时间戳间隔与显式采样率不一致")
-    return Recording(matrix.T,sampling_rate,fields,[units]*len(fields),str(p),hashlib.sha256(raw).hexdigest())
+    return Recording(matrix.T,sampling_rate,fields,[units.strip()]*len(fields),str(p),checksum)
 
 MNE_READERS = {
     ".edf": "read_raw_edf", ".bdf": "read_raw_bdf", ".gdf": "read_raw_gdf",
@@ -110,8 +155,20 @@ def load_recording(path, *, sampling_rate: float | None = None, units: str | Non
         if not len(eeg_indices):
             raise EEGError("文件中未识别到 EEG 类型通道；请先在采集软件或转换流程中明确通道类型")
         channels=[all_names[int(i)] for i in eeg_indices]
-        # MNE stores EEG internally in volts and performs a unit conversion here.
-        data=raw.get_data(picks=eeg_indices,units="uV")
+        originals=getattr(raw,"_orig_units",None) or {}
+        original_units=[str(originals.get(c) or "unknown") for c in channels]
+        # EDF/BDF can lack an explicit physical dimension. Never scale these
+        # channels as if they were known volts.
+        stored_units=["µV"]*len(channels)
+        if originals and p.suffix.lower() in {".edf",".bdf"}:
+            data=raw.get_data(picks=eeg_indices)
+            for i, unit in enumerate(original_units):
+                if unit.strip().lower() in VOLTAGE_TO_UV:
+                    data[i]*=1e6
+                else:
+                    stored_units[i]=unit
+        else:
+            data=raw.get_data(picks=eeg_indices,units="uV")
         sfreq=float(raw.info["sfreq"])
         custom_ref=raw.info.get("custom_ref_applied")
         reference="recording metadata indicates custom reference" if custom_ref else "unknown"
@@ -125,47 +182,114 @@ def load_recording(path, *, sampling_rate: float | None = None, units: str | Non
         montage_positions=montage_obj.get_positions().get("ch_pos",{}) if montage_obj else {}
         montage="coordinates_available" if montage_positions else None
         annotations=getattr(raw,"annotations",None)
-        annotation_labels=sorted({str(label).strip() for label in annotations.description if str(label).strip()}) if annotations is not None else []
-        channel_positions={name:np.asarray(position,dtype=float).tolist() for name,position in montage_positions.items() if name in channels}
+        annotation_labels=[]
+        channel_positions={name:np.asarray(position,dtype=float).tolist() for name,position in montage_positions.items() if name in channels and np.isfinite(position).all()}
         embedded_events=[]
-        if annotations is not None and len(annotations):
-            event_id={label:index+1 for index,label in enumerate(dict.fromkeys(map(str,annotations.description)))}
-            annotation_events,_=mne.events_from_annotations(raw,event_id=event_id,regexp=None,verbose="ERROR")
-            reverse={value:key for key,value in event_id.items()}
-            durations=list(annotations.duration)
-            for sample,_,code in annotation_events:
-                event_label=reverse.get(int(code),"event")
-                embedded_events.append({"label":event_label,"onset_seconds":float((int(sample)-int(raw.first_samp))/sfreq),
-                                        "duration_seconds":float(durations[len(embedded_events)]) if len(embedded_events)<len(durations) else 0.0})
-        import mne as _mne
+        errors = []
+        try:
+            if annotations is not None and len(annotations):
+                annotation_labels=sorted({str(label).strip() for label in annotations.description if str(label).strip()})
+                # MNE stores onsets relative to the recording clock. Preserve
+                # fractional times until projecting onto the requested sample grid.
+                for onset,event_label,duration in zip(annotations.onset,annotations.description,annotations.duration):
+                    seconds=float(onset)-float(raw.first_time)
+                    if not np.isfinite(seconds):
+                        raise ValueError("标注时间无效")
+                    if duration is None or not np.isfinite(duration) or duration<0:
+                        duration=None
+                    else:
+                        duration=float(duration)
+                    embedded_events.append({"label":event_label,"onset_seconds":seconds,
+                                            "duration_seconds":duration,
+                                            "duration_status":"unknown" if duration is None else "known" if duration else "instant"})
+        except (ValueError,TypeError,RuntimeError,IndexError,KeyError):
+            embedded_events = []
+            errors.append("文件内标注解析失败，请核对原始标注")
+        auxiliary = [{"name":name,"type":kind} for name,kind in zip(all_names,raw.get_channel_types())
+                     if kind != "eeg"]
+        triggers = []
+        for aux in auxiliary:
+            if aux["type"] != "stim":
+                if aux["name"].lower() in ("status","trigger"):
+                    errors.append(aux["name"]+" 未标记为刺激通道，请核对设备设置")
+                continue
+            try:
+                # Preserve unmasked device codes. Require selection before use.
+                marks = mne.find_events(raw,stim_channel=aux["name"],consecutive=True,
+                                        shortest_event=1,initial_event=True,verbose="ERROR")
+                for sample,_,code in marks:
+                    triggers.append(dict(label=str(int(code)),onset_seconds=float((int(sample)-raw.first_samp)/sfreq),
+                                         duration_seconds=0,duration_status="instant",channel=aux["name"]))
+            except (ValueError,RuntimeError,TypeError):
+                errors.append(aux["name"]+" 触发解析失败，请核对触发规则")
         non_eeg=[name for i,name in enumerate(all_names) if i not in set(map(int,eeg_indices))]
-        provenance=[{"reader":"MNE","mne_version":_mne.__version__,"format":p.suffix.lower(),
-                     "stored_signal_units":"µV","non_eeg_channels_excluded":non_eeg}]
-        return Recording(data,sfreq,channels,["µV"]*len(channels),p.name,
-                         checksum or hashlib.sha256(p.read_bytes()).hexdigest(),reference,
+        provenance=[{"reader":"MNE","mne_version":mne.__version__,"format":p.suffix.lower(),
+                     "stored_signal_units":stored_units[0] if len(set(stored_units))==1 else stored_units,
+                     "non_eeg_channels_excluded":non_eeg,
+                     "device":(raw.info.get("device_info") or {}).get("model"),
+                     "highpass":raw.info.get("highpass"),"lowpass":raw.info.get("lowpass"),
+                     "trigger_rule":"nonzero changes, initial included, unmasked"}]
+        return Recording(data,sfreq,channels,stored_units,p.name,
+                         checksum or hashlib.sha256(p.read_bytes()).hexdigest(),reference,original_units=original_units,
                          provenance=provenance,recorded_at=recorded_at,montage=montage,
                          annotation_labels=annotation_labels,channel_positions=channel_positions,
-                         embedded_events=embedded_events)
+                         embedded_events=embedded_events,trigger_events=triggers,event_errors=errors,auxiliary_channels=auxiliary)
     except EEGError:
         raise
     except Exception as exc:
-        raise EEGError(f"{p.suffix.upper()} 文件无法读取：{exc}。请同时选择该格式所需的配套文件（如 .vhdr + .eeg + .vmrk 或 .set + .fdt）") from exc
+        raise EEGError(f"{p.name} 无法读取。请检查文件头、信号数据与配套文件（如 .vhdr + .eeg + .vmrk 或 .set + .fdt）") from exc
 
 def quality_report(rec, *, flat_seconds=2.0, amplitude_limit_uv=None):
     """Uncalibrated research screening; unknown/non-voltage units remain unassessed."""
     x=rec.data
-    flat_n=max(1,int(flat_seconds*rec.sampling_rate))
-    flat=[rec.channels[i] for i,row in enumerate(x) if len(row)>=flat_n and np.ptp(row)==0]
+    if not np.isfinite(flat_seconds) or flat_seconds<=0:
+        raise EEGError("平直检测时长必须为有限正数")
+    if amplitude_limit_uv is not None and (not np.isfinite(amplitude_limit_uv) or amplitude_limit_uv<=0):
+        raise EEGError("幅值阈值必须为有限正数")
+    rate=rec.sampling_rate
+    flat_n=max(2,int(np.ceil(flat_seconds*rate)))
+    flat,local,intervals=[],[],[]
+    finite_samples=0
+    count=0
+    for name,row in zip(rec.channels,x):
+        valid=np.isfinite(row)
+        finite_samples+=int(valid.sum())
+        if len(row)<flat_n:
+            continue
+        same=(row[:-1]==row[1:]) & valid[:-1] & valid[1:]
+        edges=np.flatnonzero(np.diff(same,prepend=False,append=False))
+        starts,ends=edges[::2],edges[1::2]+1
+        hit=ends-starts>=flat_n
+        if not hit.any():
+            continue
+        (flat if ends[0]-starts[0]==len(row) else local).append(name)
+        count+=int(hit.sum())
+        # Bound the response size while preserving total counts per recording.
+        remaining=1000-len(intervals)
+        for i,j in zip(starts[hit][:remaining],ends[hit][:remaining]):
+            start,stop=int(i),int(j)
+            intervals.append(dict(channel=name,start_sample=start,end_sample_exclusive=stop,
+                start_seconds=start/rate,end_seconds=stop/rate,duration_seconds=(stop-start)/rate))
+    fraction=finite_samples/x.size
+    flat_item=dict(id="flat_channels",weight=20,channels=flat,local_channels=local,
+                   intervals=intervals,interval_count=count,threshold_seconds=flat_seconds,
+                   intervals_truncated=count>len(intervals))
+    if x.shape[1]<flat_n:
+        flat_item.update(score=None,status="not_assessable",reason="记录长度不足以判断平直区间")
+    else:
+        # Only entire-channel flatness contributes to this legacy channel score.
+        flat_item.update(score=100*(1-len(flat)/len(rec.channels)),status="assessed")
     items=[
-      {"id":"completeness","weight":20,"score":100.0,"metric":{"finite_fraction":1.0},"status":"assessed"},
-      {"id":"flat_channels","weight":20,"score":100*(1-len(flat)/len(rec.channels)),"channels":flat,"status":"assessed"},
+      {"id":"completeness","weight":20,"score":100*fraction,"metric":{"finite_fraction":fraction,
+          "finite_samples":finite_samples,"total_samples":x.size},"status":"assessed"},
+      flat_item,
     ]
-    units_ok=all(u.lower() in {"uv","µv","μv","mv","v"} for u in rec.units)
+    units_ok=rec.voltage_units_confirmed
     if amplitude_limit_uv is None or not units_ok:
         items.append({"id":"extreme_amplitude","weight":15,"score":None,"status":"not_assessable",
                       "reason":"未配置阈值或单位非明确电压单位"})
     else:
-        scale=np.array([{"v":1e6,"mv":1e3,"uv":1,"µv":1,"μv":1}[u.lower()] for u in rec.units])[:,None]
+        scale=np.array([VOLTAGE_TO_UV[u.strip().lower()] for u in rec.units])[:,None]
         frac=np.mean(np.abs(x*scale)>amplitude_limit_uv,axis=1)
         items.append({"id":"extreme_amplitude","weight":15,"score":100*(1-float(frac.mean())),"status":"assessed",
                       "threshold_uv":amplitude_limit_uv,"channels":[rec.channels[i] for i,v in enumerate(frac) if v>.01]})
@@ -175,18 +299,25 @@ def quality_report(rec, *, flat_seconds=2.0, amplitude_limit_uv=None):
     return {"score":round(sum(i["score"]*i["weight"] for i in assessed)/denom,2) if denom else None,
             "coverage_percent":round(100*denom/sum(i["weight"] for i in items),2),
             "interpretation":"科研初筛建议，未经代表性数据校准，不用于临床诊断",
-            "config_version":"draft-0.1","items":items}
+            "config_version":"draft-0.2","items":items}
 
 def align_events(rec, events, *, offset_seconds, confirmed):
-    if not confirmed: raise EEGError("事件偏移尚未由用户确认")
+    from .event_timing import map_sample
+    if confirmed is not True: raise EEGError("事件偏移尚未由用户确认")
     out=[]
     for e in events:
         label=str(e.get("label","")).strip(); onset=float(e["onset_seconds"])+offset_seconds
-        duration=float(e.get("duration_seconds",0))
+        raw_duration=e.get("duration_seconds")
+        duration=0.0 if raw_duration is None else float(raw_duration)
         if not label or not np.isfinite(onset+duration) or duration<0: raise EEGError("事件标签、时间或时长无效")
-        if onset<0 or onset+duration>rec.duration: raise EEGError(f"事件越出 EEG 时间范围: {label} @ {onset:g}s")
-        out.append({"label":label,"onset_seconds":onset,"duration_seconds":duration,
-                    "sample_index":int(round(onset*rec.sampling_rate))})
+        try:
+            projection=map_sample(onset,rec.sampling_rate,rec.data.shape[1])
+        except ValueError as exc:
+            raise EEGError(f"事件越出 EEG 时间范围: {label} @ {onset:g}s") from exc
+        if onset+duration>rec.duration: raise EEGError(f"事件越出 EEG 时间范围: {label} @ {onset:g}s")
+        out.append({"label":label,"onset_seconds":onset,"duration_seconds":duration if raw_duration is not None else None,
+                    "duration_status":"unknown" if raw_duration is None else "known" if duration else "instant",
+                    **projection})
     return out
 
 def _derive(rec,data,step,params):
@@ -237,7 +368,8 @@ def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=Non
                              ica_exclude=None, use_ica=True, compute_erp=True,
                              epoch_tmin=-.2, epoch_tmax=.8, baseline_tmin=-.2,
                              baseline_tmax=0.0, reject_peak_to_peak=150.0,
-                             event_labels=None, progress=None):
+                             event_labels=None, progress=None, chart_data=None,
+                             chart_grants=(), chart_channel=None):
     """Apply explicit sensor geometry, bad-channel repair, filtering, rereferencing,
     and event-locked baseline-corrected epoch rejection/averaging.
 
@@ -262,7 +394,9 @@ def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=Non
             raise EEGError("基线区间必须为有效分段内的时间范围")
         if not np.isfinite(reject_peak_to_peak) or reject_peak_to_peak<=0:
             raise EEGError("坏段峰峰值阈值必须是正数")
-    if len({str(unit).strip().lower() for unit in rec.units})!=1:
+    if not rec.voltage_units_confirmed:
+        raise EEGError("请先确认 EEG 通道电压单位，再执行预处理")
+    if len({VOLTAGE_TO_UV[unit.strip().lower()] for unit in rec.units})!=1:
         raise EEGError("预处理要求所有 EEG 通道使用相同单位")
 
     if progress: progress(20,"electrodes","正在加载或应用所选电极坐标。")
@@ -330,12 +464,18 @@ def preprocess_event_related(rec, events, *, layout="recorded", bad_channels=Non
         "marked_bad_channels":bad,"interpolated_channels":interpolated,"reference":reference,
         "reference_channels":reference_channels or [],"use_ica":use_ica,"compute_erp":compute_erp}
     result={"preprocessing":preprocessing}
+    if chart_data is not None:
+        from .report_charts import capture_stages, capture_final
+        capture_stages(chart_data, chart_grants, chart_channel, events,
+                       rec, repaired, filtered, processed, preprocessing)
     if use_ica or compute_erp:
         chosen=set(str(label).strip() for label in (event_labels or []) if str(label).strip())
         events_used=[event for event in events if not chosen or str(event.get("label","")) in chosen]
     if use_ica:
         processed, result["ica"], preprocessing["ica"] = _apply_ica(
             processed, bad, low_hz, high_hz, ica_exclude, events_used, epoch_tmin, epoch_tmax, progress)
+    if chart_data is not None:
+        capture_final(chart_data, chart_grants, processed, result.get("ica"))
     if not compute_erp:
         result["status"]="skipped"
         return processed,result

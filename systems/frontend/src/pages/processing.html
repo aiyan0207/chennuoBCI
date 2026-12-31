@@ -10,6 +10,7 @@
       <div class="processing-record-node"><span class="processing-record-number">00</span><label
           class="processing-file"><span>分析记录</span><select id="processFile"
             onchange="selectFile(this.value)"></select></label></div>
+      <div id="appliedTask" class="callout hidden"><span></span> <button type="button">解除方案</button></div>
       <details class="processing-section" open>
         <summary class="processing-step"><span>01</span>
           <div>
@@ -61,11 +62,13 @@
         <summary class="processing-step"><span>03</span>
           <div>
             <h2>事件分段与坏段拒绝</h2>
-            <p>基于记录内标注和已关联事件计算 ERP；空事件标签表示使用全部事件。</p>
+            <p>仅使用已确认版本计算 ERP；空事件标签表示使用全部事件。</p>
           </div>
         </summary>
+        <label>分析模式<select id="eventMode"><option value="continuous">连续分析（跳过 ERP）</option><option value="event" disabled>事件锁定分析</option></select></label>
+        <div id="processingEvents"></div>
         <div id="eventInfo" class="callout">正在检查记录内标注和已关联事件…</div>
-        <div class="processing-filters">
+        <div class="processing-filters" id="epochInputs">
           <label><span class="processing-field-title">事件标签（逗号分隔）</span><input id="eventLabels" type="text"
               placeholder="留空：使用全部事件"><small>事件时间来自文件标注或已确认关联的事件表。</small></label>
           <label><span class="processing-field-title">分段开始时间（秒）</span><input id="epochStart" type="number" value="-0.2"
@@ -157,7 +160,7 @@
         <div class="sub">查看当前版本开放的预处理记录和分析结果。</div>
       </div>
       <div class="row result-toolbar"><button data-permission="analysis.export" onclick="downloadJSON()">下载分析结果 JSON</button><button
-          data-permission="analysis.export analysis.bandpower" onclick="downloadBandCSV()">下载频带功率 CSV</button><span id="resultVersion" class="status">尚无结果</span></div>
+          data-permission="analysis.export analysis.bandpower" onclick="downloadBandCSV()">下载频带功率 CSV</button><button id="resultReportButton" data-permission="report.read report.generate analysis.read">生成报告</button><span id="resultVersion" class="status">尚无结果</span></div>
     </div>
     <div id="resultEmpty" class="card empty">分析完成或失败后，结果和可用的部分输出会显示在这里。</div>
     <div id="resultPanel" class="hidden">

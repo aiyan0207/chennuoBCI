@@ -23,13 +23,30 @@ LEGACY_DEPENDENCIES = {
     "report.download": ["report.read"],
 }
 
+REPORT_ADDITIONS = {
+    "report.generate": "生成报告", "report.preview": "在线预览",
+    "report.chart_download": "下载单个图表", "report.zip_download": "打包下载图表",
+    "report.delete": "删除报告", "report.custom_template": "使用自定义模板",
+}
+PARADIGM_LABELS = {
+    "paradigm.read": "查看实验范式库", "paradigm.edit": "设计、识别和发布范式",
+    "paradigm.bind": "关联范式与维护记录方案", "paradigm.share": "共享范式及申请公开",
+}
 PERMISSION_LABELS = {
+    **PARADIGM_LABELS,
+    **REPORT_ADDITIONS,
     **LEGACY_LABELS, "analysis.run": "运行分析",
     "processing.filter": "滤波", "processing.reference": "重参考",
     "processing.ica": "ICA 分析和成分重算", "analysis.erp": "事件相关电位",
     "analysis.psd": "功率谱密度", "analysis.bandpower": "频带功率",
 }
 PERMISSION_DEPENDENCIES = {
+    "paradigm.edit": ["paradigm.read"], "paradigm.share": ["paradigm.read"],
+    "paradigm.bind": ["paradigm.read","recording.read","event.manage","quality.read"],
+    "report.generate": ["report.read", "analysis.read"],
+    "report.preview": ["report.read"], "report.delete": ["report.read"],
+    "report.chart_download": ["report.read"], "report.zip_download": ["report.chart_download"],
+    "report.custom_template": ["report.read"],
     **LEGACY_DEPENDENCIES, "analysis.run": ["analysis.read", "processing.filter"],
     "processing.filter": ["processing.read"],
     "processing.reference": ["analysis.run"], "processing.ica": ["analysis.run"],
@@ -102,7 +119,14 @@ def user_permissions(db, row, *, plan_id=None):
                 JOIN software_plans p ON p.id=pp.plan_id AND p.active=1
                 JOIN system_permissions s ON s.code=pp.permission_code AND s.enabled=1
                 WHERE pp.plan_id=?""", (plan_id or effective_plan(row),))}
-    return [code for code in PERMISSION_LABELS if code in grants]
+    # Disabled dependencies must also disable their children at request time.
+    grants.intersection_update(PERMISSION_LABELS)
+    while True:
+        invalid = {code for code in grants
+                   if not grants.issuperset(PERMISSION_DEPENDENCIES.get(code, ()))}
+        if not invalid:
+            return [code for code in PERMISSION_LABELS if code in grants]
+        grants.difference_update(invalid)
 
 
 def permission_catalog(db):
@@ -142,6 +166,20 @@ def _migrate_software_plans(db):
 def connect():
     DATA.mkdir(parents=True,exist_ok=True)
     c=sqlite3.connect(DB); c.row_factory=sqlite3.Row
+    c.execute("PRAGMA busy_timeout=5000")
+    initial_version = c.execute("PRAGMA user_version").fetchone()[0]
+    if initial_version < 8:
+        from .report_schema import backup_before_upgrade
+        try:
+            backup_before_upgrade(c, DB)
+            c.execute("PRAGMA journal_mode=WAL")
+        except Exception:
+            c.close()
+            raise
+    if initial_version == 8:
+        from contextlib import closing
+        with closing(sqlite3.connect(DATA / f"eeg-before-v9-{time.time_ns()}.sqlite3")) as backup:
+            c.backup(backup)
     c.executescript("""
     CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, salt TEXT, password_hash TEXT);
     CREATE TABLE IF NOT EXISTS folders(id INTEGER PRIMARY KEY, owner INTEGER, name TEXT, created REAL);
@@ -208,6 +246,61 @@ def connect():
             if version < 7:
                 migrate_endpoints(c, PERMISSION_LABELS)
                 c.execute("PRAGMA user_version=7")
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] < 8:
+            from .report_schema import migrate_reports
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] == 7:
+                migrate_reports(c, REPORT_ADDITIONS)
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] < 9:
+            from .event_store import migrate as migrate_events
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] == 8:
+                migrate_events(c)
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] == 9:
+            from .paradigm_store import migrate as migrate_paradigms, backup_before
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] == 9:
+                # Earlier versions have their own restore point. A fresh database has no prior data.
+                if initial_version == 9:
+                    backup_before(DB, 10)
+                migrate_paradigms(c)
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] == 10:
+            from .paradigm_store import migrate_drafts, backup_before
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] == 10:
+                if initial_version == 10:
+                    backup_before(DB, 11)
+                migrate_drafts(c)
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] == 11:
+            from .paradigm_store import migrate_recognition, backup_before
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] == 11:
+                if initial_version == 11:
+                    backup_before(DB, 12)
+                migrate_recognition(c)
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] == 12:
+            from .paradigm_store import backup_before
+            from . import acquisition
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] == 12:
+                if initial_version == 12:
+                    backup_before(DB, 13)
+                acquisition.migrate(c)
+            c.commit()
+        if c.execute("PRAGMA user_version").fetchone()[0] == 13:
+            from .paradigm_store import backup_before
+            from . import paradigm_schema
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("PRAGMA user_version").fetchone()[0] == 13:
+                if initial_version == 13:
+                    backup_before(DB, 14)
+                paradigm_schema.migrate(c)
             c.commit()
         c.execute("PRAGMA foreign_keys=ON")
         return c

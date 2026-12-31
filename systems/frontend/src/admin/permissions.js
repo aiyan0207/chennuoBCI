@@ -34,7 +34,8 @@ export function mountPermissions ({ list, refresh }) {
         const rows = endpointMode
           ? perms.endpoints
               .filter(e =>
-                match([e.method, e.path, ...e.codes, labels(e.codes)].join(' '))
+                match([e.method, e.path, ...e.codes, labels(e.codes),
+                  ...perms.items.filter(i => e.codes.includes(i.code)).map(i => i.module)].join(' '))
               )
               .map(
                 e =>
@@ -43,7 +44,10 @@ export function mountPermissions ({ list, refresh }) {
                   )}</strong></td><td class="admin-wrap">${escape(
                     e.path
                   )}</td>
-            <td class="admin-wrap">${escape(labels(e.codes))}</td></tr>`
+            <td class="admin-wrap">${escape(labels(e.codes))}
+            <details><summary>前置功能和授权版本</summary>${e.codes.map(code =>
+              `<p>${escape(code)} · 依赖 ${escape(labels(perms.dependencies[code] || []))}<br>
+              已选版本　${escape(plans.filter(p => p.grants.includes(code)).map(p => p.name).join('、') || '无')}</p>`).join('')}</details></td></tr>`
               )
           : perms.items
               .filter(i =>
@@ -57,7 +61,9 @@ export function mountPermissions ({ list, refresh }) {
                   item.name
                 )}<div class="sub">${escape(item.code)}</div></td>
               <td>${
-                item.resources.length || '界面操作'
+                item.resources.length
+                  ? `<details><summary>${item.resources.length} 条</summary>${item.resources.map(r => `<p class="admin-wrap">${escape(r)}</p>`).join('')}</details>`
+                  : '界面操作'
               }</td><td class="admin-wrap">${
                   parents.length ? escape(labels(parents)) : '—'
                 }</td>

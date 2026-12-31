@@ -24,9 +24,16 @@
     </div>
     <input id="eventSourceFile" class="visually-hidden" type="file" accept=".bdf,.csv,.tsv,.txt" onchange="readEventSourceFile(this.files[0])">
     <div id="eventForm" class="event-form hidden">
-      <div class="formgrid"><div><label>EEG 记录</label><select id="eventFile" disabled></select></div><div><label>偏移 (秒)</label><input id="eventOffset" type="number" value="0" step="any"></div><div><label>确认偏移</label><label class="event-confirm-label"><input id="eventConfirmed" type="checkbox">已核对并确认此偏移</label></div></div>
+      <div id="eventControls"></div>
+      <p class="sub">仅对外部文件和手动录入加偏移。对齐时间 = 事件时间 + 偏移，0 秒对应 EEG 记录起点。刺激通道按非零编码变化提取，未使用掩码，请核对设备编码。</p>
+      <div class="formgrid"><div><label>EEG 记录</label><select id="eventFile" disabled></select></div><div><label>偏移 (秒)</label><input id="eventOffset" type="number" value="0" step="any"></div><div><label>确认偏移</label><label class="event-confirm-label"><input id="eventConfirmed" type="checkbox">已核对来源、时间和偏移</label></div></div>
       <label>事件表（每行：时间秒,标签,时长秒）</label><textarea id="eventRows" class="events" placeholder="12.06,trial_start,0"></textarea>
-      <button style="margin-top:10px" onclick="saveEvents()">校验并关联事件</button>
+      <div class="ev-actions">
+        <button id="evPreview">预览校验</button><button id="evSave" class="primary" disabled>确认采用</button>
+        <button id="evRevoke" hidden>撤销版本</button><button id="evContinue" data-permission="processing.read">连续分析</button>
+        <button id="evLater">稍后关联</button>
+      </div>
+      <div id="evPreviewList"></div><p id="evHistory" class="sub"></p>
     </div>
     <div id="eventMsg" class="msg hidden" role="status" aria-live="polite"></div>
   </section>

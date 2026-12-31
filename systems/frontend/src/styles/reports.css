@@ -1,0 +1,29 @@
+#view-reports [hidden],#rpDialog [hidden]{display:none}
+#rpDialog,#rpChartDialog{width:min(820px,94vw);max-height:90dvh;padding:24px}
+#rpDialog h2,#rpChartDialog h2{margin:0}
+.rp-actions,#rpFilters{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#rpFilters{margin:16px 0}
+#rpFilters :is(input,select){width:auto;max-width:220px;min-width:0}
+#rpFilters label{display:flex;align-items:center;margin:0;gap:8px}
+#rpSources,#rpLegacyRows{max-height:290px}
+#view-reports tbody tr{cursor:default}
+#view-reports td small,.rp-choice small{display:block;color:var(--muted);font-weight:400}
+#view-reports td:first-child{white-space:normal;overflow-wrap:anywhere;min-width:150px;max-width:280px}
+#view-reports td button,.rp-chart button{min-height:32px;padding:5px 9px;font-size:13px}
+#view-reports td .rp-actions{min-width:190px}
+#rpPager{justify-content:flex-end;margin-top:12px}
+#rpDialog fieldset{border:0;min-width:0;padding:0;margin:0}
+#rpDialog summary,#rpLegacy summary{cursor:pointer;color:var(--brand-ink);font-weight:650}
+.rp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 14px}
+.rp-grid label{min-width:0}
+#rpDialog :is(input,textarea,select){margin-top:5px;font-weight:400}
+#rpDialog .rp-choice{display:flex;gap:10px;background:var(--surface-soft);border-radius:8px;padding:10px;margin:4px 0;align-items:center}
+#rpDialog .rp-choice input{width:16px;height:16px;margin:0;accent-color:var(--brand)}
+#rpDialog .rp-choice:has(input:disabled){color:var(--muted)}
+#rpDialog details{margin-top:12px}
+.rp-chart{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+.rp-chart span:first-child{flex:1}
+.rp-error,.rp-danger,#reportMsg:not(:empty){color:var(--danger);overflow-wrap:anywhere}
+#rpViewer iframe{display:block;width:100%;height:75vh;border:1px solid var(--line);border-radius:10px;margin:16px 0}
+#rpViewer h1{overflow-wrap:anywhere}
+@media(max-width:680px){.rp-grid{grid-template-columns:1fr}#rpDialog,#rpChartDialog{padding:16px}#rpFilters :is(input,select){max-width:100%}#rpViewer iframe{height:60vh}}

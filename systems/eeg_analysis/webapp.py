@@ -1,19 +1,29 @@
 """FastAPI application for the EEG research analysis MVP."""
 from __future__ import annotations
-from contextlib import closing
+from contextlib import closing, asynccontextmanager
 import hashlib, hmac, json, logging, os, secrets, shutil, time, uuid, threading, tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any
 from fastapi import Depends, BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from . import server as storage
+from . import server as storage, event_store, paradigm_api
 from .admin import register_admin
+from . import acquisition, paradigm_schema
 from .permissions import ROUTES, check_routes
 from .purchases import apply_purchase
 from .core import EEGError, load_recording, quality_report, filter_recording, psd, bandpower, align_events, preprocess_event_related
 
-app=FastAPI(title="EEG Research Analysis API",version="0.1.0",
+from . import reports as report_api, report_templates
+
+
+@asynccontextmanager
+async def lifespan(app):
+    report_api.recover()
+    yield
+
+
+app=FastAPI(lifespan=lifespan, title="EEG Research Analysis API",version="0.1.0",
             description="科研与工程分析原型；不用于临床诊断")
 MAX_UPLOAD=1024*1024*1024
 MAX_UPLOAD_FILES=10000
@@ -49,7 +59,8 @@ def profile(row):
     return {**{k: row[k] for k in ("id", "username", "role", "plan", "plan_expires_at", "starts_at", "expires_at")},
             "server_time": time.time(),
             "effective_plan": row["effective_plan"], "effective_plan_name": row["effective_plan_name"],
-            "permissions": row["permissions"], "purchase": row.get("purchase")}
+            "permissions": row["permissions"], "purchase": row.get("purchase"),
+            "entitlement": row.get("entitlement")}
 
 def current_user(request: Request) -> int:
     if hasattr(request.state, "account"):
@@ -67,8 +78,12 @@ def current_user(request: Request) -> int:
     return request.state.account["id"]
 
 def require_analysis(row):
-    if "analysis.run" not in profile(row)["permissions"]:
+    if "analysis.run" not in row["permissions"]:
         raise HTTPException(403, "当前账号未开放运行分析权限，请联系管理员。")
+
+
+def history_summary_only(user):
+    return user["effective_plan"] == "basic" and "analysis.run" not in user["permissions"]
 
 register_admin(app, current_user)
 
@@ -93,7 +108,11 @@ def me(request: Request, response: Response):
 
 @app.post("/api/register")
 async def register(request: Request,response: Response):
-    d=await payload(request); username=str(d.get("username","")).strip(); password=str(d.get("password",""))
+    d=await payload(request)
+    if not all(isinstance(d.get(key), str) for key in ("username", "password")):
+        raise HTTPException(400, "用户名和密码必须为文本")
+    username=d["username"].strip()
+    password=d["password"]
     if d.keys() - {"username","password"}: raise HTTPException(400,"注册只接受用户名和密码")
     if len(username)<3 or len(password)<8: raise HTTPException(400,"用户名至少 3 个字符，密码至少 8 位")
     salt=secrets.token_hex(16); ph=hashlib.pbkdf2_hmac("sha256",password.encode(),salt.encode(),180000).hex()
@@ -137,8 +156,11 @@ app.router.dependencies.append(Depends(current_user))
 @app.get("/api/folders")
 def folders(request: Request):
     uid=current_user(request); c=storage.connect()
-    rows=c.execute("""SELECT p.id,p.name,p.created,count(f.id) AS record_count
+    rows=c.execute("""SELECT p.id,p.name,p.created,count(f.id) AS record_count,
+        count(distinct a.subject) AS subject_count,count(distinct a.subject||':'||a.session) AS session_count,
+        count(distinct a.id) AS batch_count,count(f.id)-count(a.id) AS unassigned_count
         FROM folders p LEFT JOIN files f ON f.folder=p.id AND f.owner=p.owner
+        LEFT JOIN current_acquisitions a ON a.owner=f.owner AND a.file_id=f.id
         WHERE p.owner=? GROUP BY p.id ORDER BY p.id DESC""",(uid,)).fetchall(); c.close()
     return [dict(r) for r in rows]
 
@@ -153,34 +175,49 @@ async def create_folder(request: Request):
     row=c.execute("select id,name,created from folders where id=?",(cur.lastrowid,)).fetchone(); c.close()
     return dict(row)
 
+def _metadata(rec):
+    return {**rec.metadata(), "source": Path(rec.source).name}
+
+
+def _recording(row):
+    try:
+        return load_recording(row["path"], sampling_rate=row["rate"], units=row["units"],
+                              checksum=row["checksum"])
+    except Exception as exc:
+        logger.exception("Unable to parse file %s", row["id"])
+        raise HTTPException(422, "文件解析失败，请检查文件及配套数据后重试") from exc
+
+
 @app.get("/api/files")
 def files(request: Request):
     uid=current_user(request)
     if "recording.read" not in request.state.account["permissions"]:
         with closing(storage.connect()) as db:
             return [dict(r) for r in db.execute("SELECT id,name FROM files WHERE owner=? ORDER BY id DESC", (uid,))]
-    c=storage.connect()
-    rows=c.execute("select f.id,f.folder,f.name,f.path,f.rate,f.units,f.checksum,f.metadata,f.created,exists(select 1 from events e where e.file_id=f.id and e.owner=f.owner) as has_persisted_event_link from files f where f.owner=? order by f.id desc",(uid,)).fetchall()
-    result=[]
-    for row in rows:
-        item=dict(row); metadata=json.loads(item["metadata"])
-        if "embedded_event_count" not in metadata:
-            try:
-                rec=load_recording(item["path"],sampling_rate=item["rate"],units=item["units"],checksum=item["checksum"])
-                metadata={**metadata,"embedded_event_count":len(rec.embedded_events)}
-                c.execute("update files set metadata=? where id=? and owner=?",(json.dumps(metadata,ensure_ascii=False),item["id"],uid))
-            except Exception:
-                logger.exception("Unable to recover embedded event count for file %s",item["id"])
-                metadata={**metadata,"embedded_event_count":0}
-        item.pop("path",None)
-        has_embedded_events=int(metadata.get("embedded_event_count") or 0)>0
-        has_persisted_event_link=bool(item.pop("has_persisted_event_link"))
-        result.append({**item,"metadata":metadata,"has_embedded_events":has_embedded_events,
-                       "has_persisted_event_link":has_persisted_event_link,
-                       "has_linked_events":has_persisted_event_link or has_embedded_events,
-                       "has_validated_event_marks":has_persisted_event_link,"validated":True})
-    c.commit(); c.close()
+    result = []
+    with closing(storage.connect()) as db:
+        assignments = {r["file_id"]: dict(r) for r in db.execute(
+            "SELECT file_id,subject,session,batch FROM current_acquisitions WHERE owner=?", (uid,))}
+        rows = db.execute("SELECT * FROM files WHERE owner=? ORDER BY id DESC", (uid,)).fetchall()
+        for row in rows:
+            item = dict(row)
+            item["assignment"] = assignments.get(row["id"])
+            item.pop("owner")
+            item.pop("path")
+            metadata = json.loads(item.pop("metadata"))
+            metadata["source"] = Path(row["path"]).name
+            if "trigger_event_count" not in metadata or "embedded_event_count" not in metadata:
+                try:
+                    metadata.update(_metadata(_recording(row)))
+                    with db:
+                        db.execute("UPDATE files SET metadata=? WHERE id=? AND owner=? AND metadata=?",
+                                   (json.dumps(metadata,ensure_ascii=False),row["id"],uid,row["metadata"]))
+                except HTTPException:
+                    metadata["embedded_event_count"] = None
+            info = event_store.summary(db, uid, row["id"], metadata)
+            result.append({**item, "metadata": metadata, "validated": metadata.get("embedded_event_count") is not None, **info})
     return result
+
 
 def _safe_upload_names(raw_names: list[str]) -> list[str]:
     if not raw_names or len(raw_names)>MAX_UPLOAD_FILES:
@@ -190,7 +227,7 @@ def _safe_upload_names(raw_names: list[str]) -> list[str]:
         name=str(raw or "").replace("\\","/")
         parts=name.split("/")
         if (not name or name.startswith("/") or PurePosixPath(name).is_absolute()
-                or parts[0].endswith(":") or any(part in ("",".","..") for part in parts)):
+                or ":" in name or any(part in ("",".","..") for part in parts)):
             raise HTTPException(400,"上传文件名或相对路径无效")
         key=name.casefold()
         if key in seen: raise HTTPException(400,"上传文件中包含重复名称")
@@ -248,6 +285,31 @@ def _validated_upload_metadata(uid: int, names: list[str], data: dict[str,Any]) 
     return primary,rate,units,folder,display_name
 
 
+def _check_brainvision_files(header: Path, root: Path):
+    """A declared but missing marker file can otherwise look like an eventless EEG."""
+    with header.open("rb") as stream:
+        for raw in stream:
+            field, sep, raw_value = raw.partition(b"=")
+            if not sep or field.strip().lower() not in (b"markerfile", b"datafile"):
+                continue
+            value = raw_value.strip()
+            if not value:
+                continue
+            for encoding in ("utf-8","cp1252","gb18030"):
+                try:
+                    name = value.decode(encoding).replace("\\","/")
+                except UnicodeDecodeError:
+                    continue
+                if ":" in name or name.startswith("/") or ".." in name.split("/"):
+                    raise EEGError(f"{header.name} 配套文件须在本次上传目录内")
+                path = (header.parent / name).resolve()
+                if path.is_relative_to(root.resolve()) and path.is_file():
+                    break
+            else:
+                missing = value.decode("utf-8",errors="replace")[:160]
+                raise EEGError(f"{header.name} 缺少配套文件 {missing}，请一起选择后重新上传")
+
+
 def _commit_staged_upload(uid: int, stage_dir: Path, names: list[str], data: dict[str,Any], *, show_quality: bool) -> dict[str,Any]:
     primary,rate,units,folder,display_name=_validated_upload_metadata(uid,names,data)
     dest_dir=storage.DATA/secrets.token_hex(12); dest_dir.mkdir(parents=True,exist_ok=False)
@@ -267,21 +329,24 @@ def _commit_staged_upload(uid: int, stage_dir: Path, names: list[str], data: dic
                     if total>MAX_UPLOAD: raise HTTPException(413,"单次上传总大小不能超过 1 GB")
                     digest.update(chunk)
         dest=dest_dir/Path(*PurePosixPath(primary).parts)
+        if dest.suffix.lower()==".vhdr":
+            _check_brainvision_files(dest,dest_dir)
         checksum=digest.hexdigest()
         rec=load_recording(dest,sampling_rate=rate,units=units,checksum=checksum)
-        meta=json.dumps(rec.metadata(),ensure_ascii=False)
+        meta=json.dumps(_metadata(rec),ensure_ascii=False)
         created=time.time()
         cur=c.execute("insert into files(owner,folder,name,path,rate,units,checksum,metadata,created) values(?,?,?,?,?,?,?,?,?)",
                       (uid,folder,display_name,str(dest),rec.sampling_rate,", ".join(dict.fromkeys(rec.units)),
                        rec.checksum,meta,created))
+        result = {"id":cur.lastrowid,"name":display_name,"created":created,"file_size_bytes":dest.stat().st_size,
+                "metadata":_metadata(rec),**({"quality":quality_report(rec)} if show_quality else {})}
         c.commit()
-        return {"id":cur.lastrowid,"name":display_name,"created":created,"file_size_bytes":dest.stat().st_size,
-                "metadata":rec.metadata(),"quality":quality_report(rec) if show_quality else None}
+        return result
     except HTTPException:
         shutil.rmtree(dest_dir,ignore_errors=True); c.rollback(); raise
     except Exception as e:
         shutil.rmtree(dest_dir,ignore_errors=True); c.rollback()
-        raise HTTPException(422,str(e)) from e
+        raise HTTPException(422,str(e) if isinstance(e,EEGError) else "导入失败，请核实主文件及配套文件") from e
     finally: c.close()
 
 
@@ -392,7 +457,7 @@ async def receive_upload_chunk(upload_id: str,file_index: int,chunk_index: int,r
     if content_length and content_length.isdigit() and int(content_length)!=expected:
         raise HTTPException(400,"分片长度与文件清单不一致")
     folder=stage/"chunks"/str(file_index); folder.mkdir(parents=True,exist_ok=True)
-    target=folder/(f"{chunk_index:08d}.part"); temporary=folder/(f"{chunk_index:08d}.tmp")
+    target=folder/(f"{chunk_index:08d}.part"); temporary=folder/(f"{chunk_index:08d}.{uuid.uuid4().hex}.tmp")
     received=0
     try:
         with temporary.open("wb") as output:
@@ -401,6 +466,7 @@ async def receive_upload_chunk(upload_id: str,file_index: int,chunk_index: int,r
                 if received>expected: raise HTTPException(413,"分片大小超过预期")
                 output.write(block)
         if received!=expected: raise HTTPException(400,"分片未完整到达，请重试该分片")
+        if not (stage/"manifest.json").exists(): raise HTTPException(409,"上传已结束")
         os.replace(temporary,target)
     except Exception:
         temporary.unlink(missing_ok=True)
@@ -411,6 +477,34 @@ async def receive_upload_chunk(upload_id: str,file_index: int,chunk_index: int,r
 @app.post("/api/uploads/{upload_id}/complete",status_code=201)
 async def complete_chunk_upload(upload_id: str,request: Request):
     uid=current_user(request); stage,manifest=_chunk_session(upload_id,uid)
+    # Only one cancel or finalization may consume a manifest across workers.
+    source = stage / "manifest.json"
+    pending = stage / "finalizing.json"
+    try:
+        source.rename(pending)
+    except OSError as exc:
+        raise HTTPException(409,"上传已取消或正在完成") from exc
+    try:
+        result = _assemble_upload(uid,stage,manifest,"quality.read" in request.state.account["permissions"])
+    except Exception:
+        pending.rename(source)
+        raise
+    shutil.rmtree(stage,ignore_errors=True)
+    return result
+
+
+@app.delete("/api/uploads/{upload_id}")
+def cancel_upload(upload_id:str,request:Request):
+    stage,_ = _chunk_session(upload_id,current_user(request))
+    try:
+        (stage / "manifest.json").unlink()
+    except OSError as exc:
+        raise HTTPException(409,"上传已结束或正在完成") from exc
+    shutil.rmtree(stage,ignore_errors=True)
+    return {"cancelled":True}
+
+
+def _assemble_upload(uid,stage,manifest,show_quality):
     names=[item["name"] for item in manifest["files"]]
     for i,item in enumerate(manifest["files"]):
         chunk_folder=stage/"chunks"/str(i); target=stage/"files"/Path(*PurePosixPath(item["name"]).parts)
@@ -428,9 +522,7 @@ async def complete_chunk_upload(upload_id: str,request: Request):
                 with part.open("rb") as source: shutil.copyfileobj(source,output,1024*1024)
         if target.stat().st_size!=int(item["size"]):
             raise HTTPException(400,f"文件“{item['name']}”合并后的大小不匹配")
-    result=_commit_staged_upload(uid,stage,names,manifest["metadata"],show_quality="quality.read" in request.state.account["permissions"])
-    shutil.rmtree(stage,ignore_errors=True)
-    return result
+    return _commit_staged_upload(uid,stage,names,manifest["metadata"],show_quality=show_quality)
 
 def owned_file(fid: int,uid: int):
     c=storage.connect(); row=c.execute("select * from files where id=? and owner=?",(fid,uid)).fetchone(); c.close()
@@ -443,23 +535,23 @@ def file_detail(fid: int,request: Request):
     try:
         rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
         file_size=Path(row["path"]).stat().st_size
-    except Exception as e: raise HTTPException(422,str(e))
-    c=storage.connect()
-    saved=c.execute("select payload from events where file_id=? and owner=? order by created desc limit 1",(fid,row["owner"])).fetchone()
-    c.close()
-    linked_events=json.loads(saved["payload"]) if saved else []
-    embedded_events=rec.embedded_events
-    event_source="embedded" if embedded_events else "linked" if linked_events else "none"
-    displayed_events=embedded_events if embedded_events else linked_events
+    except Exception as e: raise HTTPException(422,"文件读取失败，请检查数据与配套文件") from e
     if "recording.read" not in request.state.account["permissions"]:
-        detail = {"id": row["id"], "quality": quality_report(rec) if "quality.read" in request.state.account["permissions"] else None}
+        detail = {"id":row["id"]}
+        if "quality.read" in request.state.account["permissions"]:
+            detail["quality"] = quality_report(rec)
         if "processing.read" in request.state.account["permissions"]:
-            detail["metadata"] = rec.metadata()
+            detail["metadata"] = _metadata(rec)
         return detail
-    return {"id":row["id"],"name":row["name"],"created":row["created"],"file_size_bytes":file_size,
-            "metadata":rec.metadata(),"quality":quality_report(rec) if "quality.read" in request.state.account["permissions"] else None,
-            "embedded_events":embedded_events,"linked_events":linked_events,
-            "displayed_events":displayed_events,"event_annotation_source":event_source}
+    with closing(storage.connect()) as db:
+        state = event_store.read(db, row["owner"], fid, rec)
+    return {"id": fid, "name": row["name"], "created": row["created"], "folder": row["folder"],
+            "file_size_bytes": file_size, "metadata": _metadata(rec),
+            **({"quality":quality_report(rec)} if "quality.read" in request.state.account["permissions"] else {}),
+            "event_counts": state["counts"], "event_warnings":state["warnings"],
+            "displayed_events": state["events"], "event_annotation_source": state.get("event_source", "none"),
+            "active_version_id": state["active_version_id"], "event_status": state["status"]}
+
 
 @app.get("/api/files/{fid}/signal")
 def signal_preview(fid: int,request: Request,channel: str | None=None,channels: str | None=None,start: float=0,end: float | None=None,points: int=1800,highpass: float | None=None,lowpass: float | None=None,notch: float | None=None,reference: str="recorded"):
@@ -474,7 +566,9 @@ def signal_preview(fid: int,request: Request,channel: str | None=None,channels: 
         rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
         if start<0 or (end is not None and end<=start): raise EEGError("时间范围无效")
         if points<100 or points>10000: raise EEGError("绘图点数必须在 100–10000 之间")
-        requested=[name.strip() for name in channels.split(",") if name.strip()] if channels else ([channel] if channel else [rec.channels[0]])
+        requested = request.query_params.getlist("trace_name")
+        if not requested:
+            requested=[name.strip() for name in channels.split(",") if name.strip()] if channels else ([channel] if channel else [rec.channels[0]])
         missing=[name for name in requested if name not in rec.channels]
         if missing: raise EEGError("未知通道："+", ".join(missing))
         lo=min(rec.data.shape[1],int(start*rec.sampling_rate))
@@ -482,6 +576,8 @@ def signal_preview(fid: int,request: Request,channel: str | None=None,channels: 
         if hi<=lo: raise EEGError("所选时间范围没有样本")
         display_data=rec.data
         if reference not in {"recorded","average"}: raise EEGError("未知的预览参考方式")
+        if reference=="average" and (not rec.voltage_units_confirmed or len(set(rec.units))!=1):
+            raise EEGError("平均参考要求通道电压单位已确认且一致")
         if reference=="average": display_data=rec.data-np.mean(rec.data,axis=0,keepdims=True)
         if highpass is not None or lowpass is not None or notch is not None:
             from scipy.signal import butter,sosfiltfilt,iirnotch,filtfilt
@@ -510,21 +606,18 @@ def signal_preview(fid: int,request: Request,channel: str | None=None,channels: 
                   "start_seconds":lo/rec.sampling_rate,"end_seconds":min(end if end is not None else rec.duration,rec.duration),
                   "aggregation":"stride decimation for display only","times_seconds":times.tolist(),
                   "traces":traces,"version":rec.version}
-        if channels is None:
+        if channels is None and len(traces)==1:
             response.update({"channel":traces[0]["channel"],"unit":traces[0]["unit"],"values":traces[0]["values"]})
         return response
     except Exception as e: raise HTTPException(422,str(e))
 
 @app.post("/api/files/{fid}/events",status_code=201)
-async def link_events(fid: int,request: Request):
-    uid=current_user(request); row=owned_file(fid,uid); d=await payload(request)
-    try:
-        rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
-        offset=float(d.get("offset_seconds",0))
-        aligned=align_events(rec,d.get("events",[]),offset_seconds=offset,confirmed=bool(d.get("confirmed",False)))
-    except Exception as e: raise HTTPException(422,str(e))
-    c=storage.connect(); c.execute("insert into events(file_id,owner,payload,created) values(?,?,?,?)",(fid,uid,json.dumps(aligned,ensure_ascii=False),time.time())); c.commit(); c.close()
-    return {"events":aligned,"offset_seconds":offset,"alignment":"user-confirmed"}
+def link_events(fid: int, request: Request, body: dict):
+    uid = current_user(request)
+    rec = _recording(owned_file(fid, uid))
+    with closing(storage.connect()) as db, db:
+        return event_store.legacy_confirm(db, uid, fid, rec, body)
+
 
 @app.post("/api/files/{fid}/events/import")
 async def import_event_bdf(fid: int,request: Request):
@@ -550,14 +643,16 @@ async def import_event_bdf(fid: int,request: Request):
                 if not size: raise HTTPException(400,"事件 BDF 文件为空")
                 try:
                     import mne
+                    import numpy as np
                     annotations=mne.read_annotations(str(event_path))
                     events=[]
                     for onset,label,duration in zip(annotations.onset,annotations.description,annotations.duration):
                         label=str(label).strip()
                         if not label: continue
-                        events.append({"onset_seconds":float(onset),"label":label,"duration_seconds":float(duration)})
+                        value = float(duration) if duration is not None and np.isfinite(duration) else None
+                        events.append({"onset_seconds":float(onset),"label":label,"duration_seconds":value})
                 except Exception as exc:
-                    raise HTTPException(422,f"无法读取 BDF+ 事件标注：{exc}") from exc
+                    raise HTTPException(422,"无法读取 BDF+ 事件标注，请核实文件格式") from exc
                 if not events: raise HTTPException(422,"BDF 文件中没有可识别的事件标注；请确认选择的是 evt.bdf")
                 return {"filename":filename,"format":"BDF+ annotations","events":events}
     except HTTPException: raise
@@ -567,14 +662,38 @@ async def import_event_bdf(fid: int,request: Request):
 
 @app.get("/api/files/{fid}/events")
 def get_file_events(fid: int,request: Request):
-    uid=current_user(request);row=owned_file(fid,uid)
-    try: rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
-    except Exception as e: raise HTTPException(422,str(e))
-    c=storage.connect();saved=c.execute("select payload,created from events where file_id=? and owner=? order by created desc limit 1",(fid,uid)).fetchone();c.close()
-    linked=json.loads(saved["payload"]) if saved else []
-    embedded=rec.embedded_events
-    return {"embedded":embedded,"linked":linked,"events":embedded+linked,
-            "sources":{"embedded":len(embedded),"linked":len(linked)}}
+    uid = current_user(request)
+    row = owned_file(fid,uid)
+    try:
+        rec = _recording(row)
+    except HTTPException as exc:
+        from types import SimpleNamespace
+        rec = SimpleNamespace(embedded_events=[], trigger_events=[], event_errors=[exc.detail])
+    with closing(storage.connect()) as db:
+        db.execute("BEGIN")
+        result = event_store.read(db, uid, fid, rec)
+        if "event.manage" not in request.state.account["permissions"]:
+            for key in ("embedded","trigger","linked","history","alignment"):
+                result.pop(key,None)
+        return result
+
+
+@app.post("/api/files/{fid}/events/preview")
+def preview_events(fid: int, request: Request, body: dict):
+    uid = current_user(request)
+    rec = _recording(owned_file(fid, uid))
+    with closing(storage.connect()) as db:
+        db.execute("BEGIN")
+        return event_store.preview(db, uid, fid, rec, body)
+
+
+@app.post("/api/files/{fid}/events/confirm")
+def confirm_events(fid: int, request: Request, body: dict):
+    uid = current_user(request)
+    rec = _recording(owned_file(fid, uid))
+    with closing(storage.connect()) as db, db:
+        return event_store.confirm(db, uid, fid, rec, body)
+
 
 def _analysis_grants(user, options):
     require_analysis(user)
@@ -586,6 +705,10 @@ def _analysis_grants(user, options):
         raise HTTPException(403, "当前版本未开放重参考")
     if "processing.ica" not in grants and (options.get("ica_exclude") or options.get("use_ica")):
         raise HTTPException(403, "当前版本未开放 ICA")
+    if "use_ica" in options and type(options["use_ica"]) is not bool:
+        raise HTTPException(422, "ICA 开关必须为布尔值")
+    if options.get("use_ica") is False and options.get("ica_exclude"):
+        raise HTTPException(422, "关闭 ICA 时不能指定排除成分")
     if "analysis.erp" not in grants and (options.get("event_labels") or options.get("compute_erp")):
         raise HTTPException(403, "当前版本未开放 ERP")
     return grants
@@ -594,6 +717,8 @@ def _analysis_grants(user, options):
 def _visible_result(result, grants):
     """Apply current entitlements to live, historical and partial results without mutating them."""
     visible = dict(result)
+    if "quality.read" not in grants or ("analysis.erp" not in grants and result.get("paradigm",{}).get("event_version_id")):
+        visible.pop("paradigm",None)
     if "quality.read" not in grants:
         visible.pop("quality", None)
     show_psd = "analysis.psd" in grants
@@ -614,6 +739,7 @@ def _visible_result(result, grants):
                                         for item in visible["channel_bandpower"]]
     event = dict(result.get("event_related", {}))
     if "analysis.erp" not in grants:
+        visible.pop("event_context", None)
         event = {k:v for k,v in event.items() if k in ("ica", "preprocessing")}
         event["status"] = "skipped"
     if "processing.ica" not in grants:
@@ -632,20 +758,48 @@ def _visible_result(result, grants):
 async def analyze(fid: int,request: Request,background_tasks: BackgroundTasks):
     uid=current_user(request); row=owned_file(fid,uid); d=await payload(request)
     grants = _analysis_grants(request.state.account, d)
+    # Freeze the event selection at submission, including for queued jobs.
+    with closing(storage.connect()) as db:
+        db.execute("BEGIN")
+        active = event_store.active_id(db, uid, fid)
+        paradigm_api.bind(db,uid,fid,active,d,grants)
+    mode = d.get("analysis_mode")
+    if mode is None:
+        wants_events = d.get("event_labels") or d.get("compute_erp") or d.get("event_version_id")
+        mode = "event" if wants_events or (active and "analysis.erp" in grants and d.get("compute_erp") is not False) else "continuous"
+    if mode not in ("event", "continuous"):
+        raise HTTPException(422, "分析模式无效")
+    if mode == "event":
+        if "analysis.erp" not in grants:
+            raise HTTPException(403, "当前版本未开放 ERP")
+        version = d.get("event_version_id", active)
+        if type(version) is not int or version != active:
+            raise HTTPException(409, "请先确认事件，或刷新已变更的事件版本")
+    else:
+        if d.get("event_labels") or d.get("compute_erp") or d.get("event_version_id") is not None:
+            raise HTTPException(422, "连续分析不能指定事件、事件版本或启用 ERP")
+        version = None
+        for key in ("epoch_tmin","epoch_tmax","baseline_tmin","baseline_tmax","reject_peak_to_peak"):
+            d.pop(key,None)
+    d.update(analysis_mode=mode, event_version_id=version, compute_erp=mode == "event")
     if d.get("background") is True:
         job_id=uuid.uuid4().hex
         job={"job_id":job_id,"file_id":fid,"owner":uid,"status":"queued","progress":0,
              "stage":"queued","message":"分析任务已排队。","created_at":time.time(),
              "source_metadata":None,"partial_result":{}}
         with _analysis_jobs_lock: _analysis_jobs[job_id]=job
-        background_tasks.add_task(_run_analysis_job,job_id,fid,uid,row,d)
+        background_tasks.add_task(_run_analysis_job,job_id,fid,uid,row,d,frozenset(grants))
         return JSONResponse(status_code=202,content={k:v for k,v in job.items() if k!="owner"})
     try:
-        result=_compute_analysis(row,d,grants)
-        _save_report_snapshot(uuid.uuid4().hex,row,result)
+        result,charts=_compute_analysis(row,d,grants)
+        job_id = uuid.uuid4().hex
+        finished_at = _save_report_snapshot(job_id,row,result,charts)
         current = account(uid, request.state.account["session_version"])
         if "analysis.read" not in current["permissions"]:
             raise HTTPException(403, "当前版本未开放分析结果")
+        if history_summary_only(current):
+            return {"summary_only": True, "job_id": job_id, "file_id": fid,
+                    "finished_at": finished_at, "status": "complete"}
         return _visible_result(result, current["permissions"])
     except HTTPException: raise
     except Exception as e: raise HTTPException(422,str(e))
@@ -657,32 +811,61 @@ def _compute_analysis(row,d,grants,progress=None):
         if progress: progress(value,stage,message,state)
     checkpoint(8,"loading","正在读取并校验记录元数据。")
     rec=load_recording(row["path"],sampling_rate=row["rate"],units=row["units"],checksum=row["checksum"])
-    state["source_metadata"]=rec.metadata()
+    state["source_metadata"]=_metadata(rec)
     raw_quality=quality_report(rec) if "quality.read" in grants else None
     state["partial_result"]={"quality":raw_quality,"provenance":rec.provenance,
         "preprocessing_checks":{"record_loaded":True,"sampling_rate_hz":rec.sampling_rate,
             "channel_count":len(rec.channels),"units":sorted(set(rec.units)),
             "embedded_event_count":len(rec.embedded_events)}}
-    c=storage.connect();saved=c.execute("select payload from events where file_id=? and owner=? order by created desc limit 1",(row["id"],row["owner"])).fetchone();c.close()
-    linked=json.loads(saved["payload"]) if saved else []
-    events=rec.embedded_events+linked
-    state["partial_result"]["preprocessing_checks"].update({"linked_event_count":len(linked),"available_event_count":len(events)})
-    labels=d.get("event_labels") or []
-    if isinstance(labels,str): labels=[label.strip() for label in labels.split(",") if label.strip()]
+    version = d["event_version_id"]
+    events = []
+    if version is not None:
+        with closing(storage.connect()) as db:
+            selection = event_store.read(db, row["owner"], row["id"], rec, version_id=version)
+            events = selection["events"]
+        if not events:
+            raise HTTPException(409, "确认版本中缺少可用事件")
+    labels = d.get("event_labels") or []
+    if isinstance(labels, str):
+        labels = [label.strip() for label in labels.split(",") if label.strip()]
+    if not isinstance(labels, list) or any(not isinstance(x, str) for x in labels):
+        raise HTTPException(422, "事件标签必须为字符串列表")
+    if set(labels) - {e["label"] for e in events}:
+        raise HTTPException(422, "所选事件标签不在确认版本中")
+    selected = [e for e in events if not labels or e["label"] in labels]
+    plan = d.get("_plan")
+    if plan and version:
+        mapping = plan["config"]["mapping"]
+        selected = [dict(e, original_label=e["label"], label=mapping[e["label"]]) for e in selected]
+    context = {"analysis_mode": d["analysis_mode"], "event_version_id": version,
+               "source_count": len(events), "selected_count": len(selected), "labels": labels}
+    state["partial_result"]["preprocessing_checks"]["available_event_count"] = len(events)
     checkpoint(16,"electrodes","记录已载入，正在准备电极定位和预处理。")
-    out,event_related=preprocess_event_related(rec,events,layout=d.get("layout","recorded"),
+    chart_data = {}
+    out,event_related=preprocess_event_related(rec,selected,chart_data=chart_data,
+        chart_grants=grants,chart_channel=d.get("channel"),layout=d.get("layout","recorded"),
         bad_channels=d.get("bad_channels",[]),detect_flat_channels=bool(d.get("detect_flat_channels",True)),
         reference=d.get("reference","average" if "processing.reference" in grants else "recorded"),reference_channels=d.get("reference_channels",[]),
         low_hz=d.get("low_hz",.5),high_hz=d.get("high_hz",45),notch_hz=d.get("notch_hz"),
-        ica_exclude=d.get("ica_exclude",[]), use_ica="processing.ica" in grants, compute_erp="analysis.erp" in grants,
+        ica_exclude=d.get("ica_exclude",[]), use_ica=d.get("use_ica","processing.ica" in grants), compute_erp=d["compute_erp"],
         epoch_tmin=d.get("epoch_tmin",-.2),epoch_tmax=d.get("epoch_tmax",.8),
         baseline_tmin=d.get("baseline_tmin",-.2),baseline_tmax=d.get("baseline_tmax",0),
-        reject_peak_to_peak=d.get("reject_peak_to_peak",150),event_labels=labels,
+        reject_peak_to_peak=d.get("reject_peak_to_peak",150),event_labels=[] if plan else labels,
         progress=lambda value,stage,message:checkpoint(value,stage,message))
+    if version:
+        context["event_source"] = selection["event_source"]
+        context["source_id"] = selection.get("source_id")
+        context["alignment"] = {k:v for k,v in (selection.get("alignment") or {}).items() if k != "sync_points"}
+        context["external_offset_seconds"] = selection["offset_seconds"]
+    context.update(filtered_count=len(events)-len(selected),
+                   accepted_count=sum(g["accepted_epochs"] for g in event_related.get("groups",{}).values()),
+                   rejected_count=sum(g["rejected_epochs"] for g in event_related.get("groups",{}).values()))
     channel=d.get("channel") or out.channels[0]
-    result = {"source_metadata":rec.metadata(), "derived_version":out.version, "provenance":out.provenance,
+    result = {"event_context": context, "source_metadata":_metadata(rec), "derived_version":out.version, "provenance":out.provenance,
               "quality":raw_quality, "preprocessing":event_related.get("preprocessing",{}),
               "event_related":event_related, "selected_channel":channel}
+    if plan:
+        result["paradigm"] = plan
     state["partial_result"] = result
     if "analysis.psd" in grants or "analysis.bandpower" in grants:
         checkpoint(90, "spectrum", "正在计算预处理后的频谱摘要。")
@@ -699,14 +882,16 @@ def _compute_analysis(row,d,grants,progress=None):
                 item.update(frequencies_hz=channel_spectrum["frequencies_hz"], psd=channel_spectrum["psd"])
             if "analysis.bandpower" in grants:
                 item["bands"] = bandpower(channel_spectrum)["bands"]
+                from .report_charts import total_power_40
+                chart_data.setdefault("total_power_40", {})[name] = total_power_40(channel_spectrum)
             result["channel_bandpower"].append(item)
             checkpoint(92+int(4*(index+1)/max(1,len(out.channels))), "channels",
                        "正在计算各通道结果（%d/%d）。"%(index+1,len(out.channels)))
     checkpoint(97, "summary", "正在汇总分析结果。")
-    return _visible_result(result, grants)
+    return _visible_result(result, grants), chart_data
 
 
-def _run_analysis_job(job_id,fid,uid,row,d):
+def _run_analysis_job(job_id,fid,uid,row,d,submitted):
     def progress(value,stage,message,state):
         with _analysis_jobs_lock:
             job=_analysis_jobs.get(job_id)
@@ -714,9 +899,27 @@ def _run_analysis_job(job_id,fid,uid,row,d):
                 job.update(status="running",progress=value,stage=stage,message=message,
                             source_metadata=state.get("source_metadata"),partial_result=state.get("partial_result",{}))
     try:
-        grants = _analysis_grants(account(uid), d)
-        result=_compute_analysis(row,d,grants,progress)
-        finished_at=_save_report_snapshot(job_id,row,result)
+        current = _analysis_grants(account(uid), d)
+        # Queueing must neither add new computations nor silently drop a selected step.
+        required = submitted.intersection({"analysis.psd", "analysis.bandpower"})
+        if d.get("use_ica", "processing.ica" in submitted):
+            required = required.union({"processing.ica"})
+        if d.get("reference", "average" if "processing.reference" in submitted else "recorded") != "recorded":
+            required = required.union({"processing.reference"})
+        if not required.issubset(current):
+            raise HTTPException(403, "排队期间分析权限已变更，请重新确认后提交")
+        grants = submitted.intersection(current)
+        if d.get("_plan"):
+            paradigm_api.require_access(grants)
+            if d["_plan"].get("template_binding"):
+                from .template_binding import ensure_available
+                with closing(storage.connect()) as db:
+                    db.execute("BEGIN")
+                    ensure_available(db,row["owner"],row["id"],d["paradigm_id"],grants)
+        with _analysis_jobs_lock:
+            _analysis_jobs[job_id].update(status="running", started_at=time.time())
+        result,charts=_compute_analysis(row,d,grants,progress)
+        finished_at=_save_report_snapshot(job_id,row,result,charts)
         with _analysis_jobs_lock:
             _analysis_jobs[job_id].update(status="complete",progress=100,stage="complete",
                 message="分析完成。原始记录未修改。",result=result,source_metadata=result.get("source_metadata"),
@@ -727,7 +930,9 @@ def _run_analysis_job(job_id,fid,uid,row,d):
             job=_analysis_jobs.get(job_id)
             if job:
                 job.update(status="failed",stage=job.get("stage") or "loading",message="分析失败；已完成的检查与部分结果仍可查看。",
-                            error=str(exc),finished_at=time.time())
+                            error=(exc.detail if isinstance(exc, HTTPException) and exc.status_code in (401,403)
+                                   else "分析未完成，请检查输入或联系管理员并提供任务编号。"),
+                            finished_at=time.time())
 
 @app.get("/api/analysis-jobs/{job_id}")
 def analysis_job(job_id: str,request: Request):
@@ -736,16 +941,29 @@ def analysis_job(job_id: str,request: Request):
         job=_analysis_jobs.get(job_id)
         if not job or job.get("owner")!=uid: raise HTTPException(404,"分析任务不存在或无权访问")
         grants = request.state.account["permissions"]
-        return {k: _visible_result(v, grants) if k in ("result", "partial_result") else v
-                for k,v in job.items() if k!="owner"}
+        if history_summary_only(request.state.account):
+            fields = ("job_id", "file_id", "status", "progress", "created_at", "started_at", "finished_at")
+            view = {key: job[key] for key in fields if key in job}
+            view.update(summary_only=True, stage=view["status"], message="当前版本仅可查看本人历史摘要")
+        else:
+            view = {k: _visible_result(v, grants) if k in ("result", "partial_result") else v
+                    for k,v in job.items() if k!="owner"}
+            stage_permission = {"ica":"processing.ica", "quality":"quality.read", "erp":"analysis.erp",
+                                "epoching":"analysis.erp", "rereference":"processing.reference"}.get(job["stage"])
+            if stage_permission and stage_permission not in grants:
+                view.update(stage=view["status"], message="任务状态已更新")
+        return JSONResponse(view, headers={"Cache-Control":"private, no-store"})
 
-def _save_report_snapshot(job_id, row, result):
+def _save_report_snapshot(job_id, row, result, charts):
     """Persist completed results without per-component trials or duplicate spectra."""
     snapshot=dict(result)
-    snapshot["channel_bandpower"]=[
-        {"channel":item["channel"],"bands":item["bands"],"unit":item["unit"]}
-        for item in result.get("channel_bandpower", []) if "bands" in item
-    ]
+    snapshot["channel_bandpower"] = []
+    for item in result.get("channel_bandpower", []):
+        saved = {k: item[k] for k in ("channel", "unit", "bands") if k in item}
+        if "psd" in item:
+            n = sum(f <= 40 for f in item["frequencies_hz"])
+            saved.update(psd=item["psd"][:n], frequencies_hz=item["frequencies_hz"][:n])
+        snapshot["channel_bandpower"].append(saved)
     event=dict(result["event_related"])
     if "ica" in event:
         event["ica"]={k:v for k,v in event["ica"].items() if k!="components"}
@@ -756,9 +974,10 @@ def _save_report_snapshot(job_id, row, result):
         payload_json=json.dumps(snapshot,ensure_ascii=False,allow_nan=False,separators=(",",":"))
         with closing(storage.connect()) as db, db:
             db.execute("""INSERT INTO report_snapshots
-                (job_id,owner,file_id,name,derived_version,finished_at,result)
-                VALUES (?,?,?,?,?,?,?)""",
-                (job_id,row["owner"],row["id"],row["name"],result["derived_version"],finished_at,payload_json))
+                (job_id,owner,file_id,name,derived_version,finished_at,result,schema_version,chart_data)
+                VALUES (?,?,?,?,?,?,?,2,?)""",
+                (job_id,row["owner"],row["id"],row["name"],result["derived_version"],finished_at,payload_json,
+                 json.dumps(charts,ensure_ascii=False,allow_nan=False,separators=(",",":"))))
     except Exception as exc:
         logger.exception("Failed to persist report snapshot %s",job_id)
         raise HTTPException(500,"分析结果未能保存到报告列表，请重试。") from exc
@@ -767,10 +986,19 @@ def _save_report_snapshot(job_id, row, result):
 @app.get("/api/reports")
 def reports(request: Request):
     uid=current_user(request)
+    grants = request.state.account["permissions"]
+    if "analysis.read" not in grants:
+        return JSONResponse([], headers={"Cache-Control":"private, no-store"})
     with closing(storage.connect()) as db:
-        rows=db.execute("""SELECT job_id,file_id,name,derived_version,finished_at
-            FROM report_snapshots WHERE owner=? ORDER BY finished_at DESC""",(uid,))
-        return JSONResponse([dict(row) for row in rows],headers={"Cache-Control":"private, no-store"})
+        rows=db.execute("""SELECT s.job_id,s.file_id,s.name,s.derived_version,s.finished_at,
+            (SELECT r.report_id FROM reports r WHERE r.job_id=s.job_id AND r.owner_id=s.owner
+             AND r.status='ready' AND r.deleted_at IS NULL ORDER BY r.finished_at DESC LIMIT 1) AS ready_report_id
+            FROM report_snapshots s WHERE s.owner=? ORDER BY s.finished_at DESC""",(uid,))
+        items = [dict(row) for row in rows]
+        if "recording.read" not in grants:
+            for item in items:
+                item["name"] = "记录 " + str(item["file_id"])
+        return JSONResponse(items,headers={"Cache-Control":"private, no-store"})
 
 @app.get("/api/reports/{job_id}/pdf")
 def download_report(job_id: str, request: Request):
@@ -780,6 +1008,15 @@ def download_report(job_id: str, request: Request):
             FROM report_snapshots WHERE job_id=? AND owner=?""",(job_id,uid)).fetchone()
     if record is None:
         raise HTTPException(404,"报告不存在或无权访问")
+    user = request.state.account
+    if not set(report_api.GENERATE).issubset(user["permissions"]):
+        with closing(storage.connect()) as db:
+            ready = db.execute("""SELECT report_id FROM reports WHERE owner_id=? AND job_id=?
+                AND status='ready' AND deleted_at IS NULL ORDER BY finished_at DESC LIMIT 1""",
+                (uid, job_id)).fetchone()
+        if not ready:
+            raise HTTPException(403, "该分析尚未生成报告，当前版本不能新建")
+        return report_api.download(request, ready["report_id"])
     try:
         from .report_pdf import render_pdf
         row=dict(record)
@@ -790,10 +1027,18 @@ def download_report(job_id: str, request: Request):
     except Exception as exc:
         logger.exception("Failed to render PDF for report %s",job_id)
         raise HTTPException(500,"PDF 生成失败，请稍后重试。") from exc
+    current = account(uid, user["session_version"])
+    if set(current["permissions"]) != set(user["permissions"]):
+        raise HTTPException(403, "权限已变化，请刷新后重试")
     return Response(pdf,media_type="application/pdf",headers={
         "Content-Disposition":f'attachment; filename="EEG-{row["file_id"]}-{row["job_id"]}.pdf"',
         "Cache-Control":"private, no-store",
     })
 
 
+paradigm_api.register(app,current_user,owned_file,_recording)
+app.include_router(report_api.router)
+app.include_router(report_templates.router)
+acquisition.register(app,current_user)
+paradigm_schema.register(app,current_user,ROUTES)
 check_routes(app)

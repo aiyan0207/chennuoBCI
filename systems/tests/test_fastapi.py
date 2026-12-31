@@ -46,6 +46,12 @@ def test_fastapi_routes_and_user_isolation(tmp_path, monkeypatch):
     assert client_b.get(f"/api/analysis-jobs/{job_id}").status_code==404
     assert client_a.post(f"/api/files/{fid}/events",json={"events":[{"label":"event","onset_seconds":1}],
                                                            "offset_seconds":0,"confirmed":True}).status_code==201
+    path = f"/api/files/{fid}/events"
+    current = client_a.get(path).json()
+    assert current["events"][0]["sample_index"] == 2
+    assert client_b.get(path).status_code == 404
+    assert client_a.post(f"/api/files/{fid}/analyze",json={
+        "analysis_mode":"event","event_version_id":current["active_version_id"]+1}).status_code == 409
     assert client_a.post("/api/logout").json()["ok"]
 
 
@@ -65,6 +71,13 @@ def test_chunked_upload_resumes_and_commits_sidecar_files(tmp_path, monkeypatch)
     manifest={"files":[{"name":"recording.csv","size":len(content)},
                        {"name":"events.csv","size":len(sidecar)}],
               "main_file":"recording.csv","sampling_rate":2,"units":"uV","folder_id":folder["id"]}
+    cancelled = owner.post("/api/uploads",json=manifest).json()["upload_id"]
+    url = f"/api/uploads/{cancelled}"
+    assert other.delete(url).status_code == 404
+    assert owner.put(url+"/files/0/chunks/0",content=content[:8]).status_code == 200
+    assert owner.delete(url).json()["cancelled"]
+    assert owner.post(url+"/complete").status_code == 404
+    assert owner.get("/api/files").json() == []
     created=owner.post("/api/uploads",json=manifest)
     assert created.status_code==201
     upload_id=created.json()["upload_id"]
@@ -119,6 +132,8 @@ def test_background_analysis_returns_complete_result(tmp_path, monkeypatch):
     assert job.status_code==200
     assert job.json()["status"]=="complete"
     assert job.json()["progress"]==100
+    assert job.json()["result"]["event_context"]["analysis_mode"] == "continuous"
+    assert job.json()["result"]["event_related"]["status"] == "skipped"
     assert job.json()["result"]["spectrum"]["channel"]=="C3"
     assert len(job.json()["result"]["channel_bandpower"])==4
     # A plan change also applies to completed jobs, their partial data and historical PDF exports.
@@ -126,8 +141,11 @@ def test_background_analysis_returns_complete_result(tmp_path, monkeypatch):
     from contextlib import closing
     with closing(server.connect()) as db, db:
         db.execute("""DELETE FROM plan_permissions WHERE plan_id='pro' AND permission_code IN
-                      ('processing.ica','processing.reference','analysis.erp','analysis.psd','quality.read')""")
-    assert client.get(f"/api/files/{fid}").json()["quality"] is None
+                      ('processing.ica','processing.reference','analysis.erp','analysis.psd','quality.read','event.manage')""")
+    for action in ("preview","confirm"):
+        assert client.post(f"/api/files/{fid}/events/{action}",json={}).status_code == 403
+    assert "history" not in client.get(f"/api/files/{fid}/events").json()
+    assert "quality" not in client.get(f"/api/files/{fid}").json()
     restricted=client.get(f"/api/analysis-jobs/{queued.json()['job_id']}").json()
 
     def verify_restricted(result):
@@ -143,6 +161,11 @@ def test_background_analysis_returns_complete_result(tmp_path, monkeypatch):
         captured.append(result)
         return b"%PDF-1.4\n%%EOF"
     monkeypatch.setattr(report_pdf,"render_pdf",capture_pdf)
+    # Download-only access no longer authorizes generation from a bare snapshot.
+    assert client.get(f"/api/reports/{queued.json()['job_id']}/pdf").status_code == 403
+    assert not captured
+    with closing(server.connect()) as db, db:
+        db.execute("INSERT INTO plan_permissions VALUES('pro','report.generate')")
     assert client.get(f"/api/reports/{queued.json()['job_id']}/pdf").status_code == 200
     verify_restricted(captured[0])
     for options in ({"reference":"average"},{"ica_exclude":[0]},{"compute_erp":True}):
